@@ -313,7 +313,7 @@ Run the scripts as `python experiments/<name>.py` from the repository root. Reus
 
 ## Tests
 
-`python -m pytest` runs the fast suite (about a minute or two); `python -m pytest -m slow` additionally executes every notebook top to bottom in a clean kernel (minutes; Split MNIST cells run only if `data/mnist` exists). The same two commands run in CI.
+`python -m pytest` runs the fast suite (about a minute or two); `python -m pytest -m slow` additionally executes every notebook top to bottom in a clean kernel (minutes; Split MNIST cells run only if `data/mnist` exists). In CI the fast suite (workflow `tests`) runs on Python 3.11 and 3.12 and the notebooks are executed top to bottom by the separate `notebooks` workflow, both on every push and pull request; `notebooks` can also be dispatched by hand.
 
 - Shared and binary code: `test_features` (ordering, counts, the shared enumeration and zero-expansion helpers, output-level expansion invariance for binary and multiclass), `test_binary_features`, `test_binary_expansion` (exact copy, zeros, identical scores and probabilities on train/eval/random/outside inputs, invariant checked every step of the loop), `test_binary_training` (finite-difference gradient, loss decrease, reproducibility, frozen coefficients, zero-init learning, per-coefficient learning rates, preservation tests, preset-override guard), `test_binary_replay`, `test_binary_data`, `test_binary_plotting`.
 - Synthetic data: `test_synthetic_data` (sinusoidal experiences bit-identical to the pre-refactor generator, circular target geometry, reproducibility, independent train/test streams, label noise), `test_joint_studies`.
