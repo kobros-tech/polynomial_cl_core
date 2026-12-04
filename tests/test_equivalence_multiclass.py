@@ -487,7 +487,11 @@ REPRODUCIBLE = [n for n in RUNS if n not in RETIRED]
 @pytest.mark.parametrize("name", REPRODUCIBLE)
 def test_run_condition_record_equals_the_former_implementation(name):
     entry = RUNS[name]
-    assert compare_records(run_current(entry), expected_record(entry)) <= TOL_RECORD
+    record = run_current(entry)
+    # ``spectral_bound_by_task`` was added after the golden records were generated; it is
+    # checked in test_spectral_bound_record.py and is the only field the fixture lacks.
+    record.pop("spectral_bound_by_task")
+    assert compare_records(record, expected_record(entry)) <= TOL_RECORD
 
 
 def test_exactly_the_runs_of_the_removed_strategies_are_retired():

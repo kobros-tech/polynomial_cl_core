@@ -300,10 +300,15 @@ src/polynomial_cl/
     degree_study.py sampling comparison, the validated per-degree rate study, current and
                     legacy study loaders
   plotting/         synthetic.py (binary plots), continual.py (CIL plots); imported on demand
+  artifacts/        result-bundle schema 2.0 and its validator (standard library only; no model code)
+  study/            study configurations, the cell runner that writes bundles, provenance, the
+                    collection check (depends on continual/, data/, artifacts/ and stable_cl)
+configs/            versioned study files (JSON): primary-comparison, degree-control
 experiments/        command-line entry points (argument parsing, configuration, writing JSON);
                     common.py holds the argument/dataset helpers they share:
                     class_incremental.py, rate_selection.py, per_degree_lr.py,
-                    degree_control.py, synthetic_degree_ablation.py, joint_training.py, run_per_degree_study.sh
+                    degree_control.py, synthetic_degree_ablation.py, joint_training.py, run_per_degree_study.sh,
+                    study.py (the command line behind the `experiments` workflow)
 notebooks/          01 joint training (reference); 02 continual learning: Part I class-incremental
                     (primary), Part II binary sequential learning (supporting, not CIL)
 tests/              see below
@@ -323,7 +328,35 @@ Run the scripts as `python experiments/<name>.py` from the repository root. Reus
 - Stable integration and equivalence: `test_stable_integration` and `test_binary_stable_integration` (the trainers call `stable_cl` with the effective rates; no second copy of the mathematics in `src/`), `test_equivalence_multiclass` and `test_equivalence_binary` (golden fixtures in `tests/golden`, recorded from the former implementation and not regenerated).
 - Replay and sampling: `test_replay_sampling` (memory draw and stored-index order, policy-to-sampler mapping, the trainer's injected sampler).
 - Structure: `test_architecture` (import graph without cycles, class-incremental code independent of the binary code, binary/model/trainer code independent of the class-incremental code, entry points not importing each other, no stale imports in source, tests, experiments and notebooks).
+- Result bundles and studies: `test_artifact_bundle` (schema 2.0: every rejection of the validator and the valid cases), `test_study_config` (study validation by stable's rules, expansion, the shipped studies), `test_study_runner` (provenance, verified data, cells run on fake data to validated bundles, the collection check, the command line), `test_spectral_bound_record`, `test_experiments_workflow` (the manual workflow is read-only and consistent with the code).
 - Workflows: `test_experiment_scripts` (the command-line tools) and `test_notebooks` (every notebook compiles, has unique valid cell ids, is committed without outputs, reads no result file, uses no retired strategy name in its class-incremental cells, passes no keyword argument that the imported package functions it calls do not accept, and executes cleanly under `-m slow`).
+
+## Studies and result bundles
+
+Results for the paper are produced by the manual `experiments` workflow, never by hand and never on push. A **study** (`configs/*.json`, validated by `polynomial_cl.study`) fixes every choice in advance: the protocol, the dataset and its SHA-256 checksums, the selection and test seeds (disjoint), training and replay settings, the methods (`ordinary`, `relaxed` with its `beta`), and the candidates every method is run with: a learning-rate grid, or one rate vector per method, times a list of degree controls. Every method gets the same candidates and the same seeds (equal budget). Learning-rate vectors and controls are validated by `stable_cl.diagonal_rates`, the rules of the shared mathematical package.
+
+| study | what it runs | cells | runs per cell |
+| --- | --- | --- | --- |
+| `primary-comparison` | `ordinary` and `relaxed` (beta 0) on a 14-value rate grid (1e-4 to 300, a superset of the earlier 0.01 to 30 grid), no degree control | 28 | 10 |
+| `degree-control` | each method at its fixed baseline rates, with the all-ones control, every single-degree control (factors 0, 0.05, 0.1, 0.25, 0.5, 0.75) and the four example vectors | 58 | 10 |
+
+A **cell** is one candidate of one method. It is run on every selection seed (on a validation split cut from the training data) and every test seed (on the test set) and written as one **result bundle** (schema 2.0, `polynomial_cl.artifacts`): `manifest.json` (revisions, workflow run, dataset checksums, protocol fingerprint, seeds, method, replay, training, environment and the per-run accuracy matrices, spectral bounds and runtimes), `runs/<role>-<seed>.json`, `logs/` and `SHA256SUMS`. The cell runner validates the bundle before it is kept and deletes it if it is invalid. Nothing is selected or summarised in core: choosing a candidate on the selection runs and reporting its test runs is the consumer's job (`polynomial_cl_bench`), which recomputes every metric from the accuracy matrices. Arrival accuracy is the diagonal of the matrix and forgetting is derived from it; neither is stored separately.
+
+Dispatch the workflow from the Actions tab and pick a study. The `plan` job downloads MNIST and checks it against the study's checksums once, so a wrong pin stops the run before any cell starts; the `run` job runs one cell per job and uploads one artifact per cell (`core-results-<core_sha12>-<run_id>-<cell>`); the `collect` job downloads all of them and checks that every planned cell is present exactly once, that each bundle is valid and equals what the study configures, and that all bundles share the same core revision, stable revision, protocol, data and workflow run. It also uploads a small index (`study-index-<run_id>`). "Re-run failed jobs" is supported (cells from different attempts of one run are accepted); re-running all jobs would try to upload artifacts whose names already exist, so dispatch a new run instead.
+
+```bash
+python experiments/study.py plan --config configs/primary-comparison.json          # the cell ids
+python experiments/study.py verify-data --config configs/primary-comparison.json   # downloads MNIST, checks checksums
+# one cell on your own machine (the bundle is labelled local: run id 0, which no real-run check accepts):
+OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 \
+  python experiments/study.py run-cell --config configs/primary-comparison.json \
+  --cell relaxed-b0-lr0.1-c1_1_1_1 --output bundles --allow-local
+python experiments/study.py check bundles/core-results-*        # validate a bundle
+```
+
+Every bundle records where it came from, and the runner refuses to write one that cannot say so: the core revision is `GITHUB_SHA` (or a clean `git` checkout), the stable revision is the commit pip installed and must equal the commit pinned in `pyproject.toml`, and the BLAS thread count must be pinned in the environment before Python starts (the workflow does this). `relaxed` runs also record `||A N||_2` of the null basis actually used at each experience (`spectral_bound`, computed by `stable_cl.spectral_bound`; `0.0` at the first experience, which has no reference inputs); `ordinary` records `null`.
+
+Not decided by the code, and left as explicit choices in the study files: the grid bounds, the seed lists, `beta` (the study lists the values to run; the shipped studies run `beta = 0`), and the MNIST checksums. The four SHA-256 values in the study files were written from the published MNIST archives and could not be checked against a download when the studies were added; the `plan` job verifies them first and a mismatch stops the run, so a wrong value costs one short job. If the job reports a mismatch, compare the downloaded files with their source and correct `dataset.sha256` in both study files. The `degree-control` study is the fixed part of the earlier design (the baseline and the single-degree and example controls); the earlier second stage, which combined the best single-degree factors found in the first, depends on its results and is not part of a fixed study. It would be a second study file written from the first stage's results.
 
 ## Reproducibility
 

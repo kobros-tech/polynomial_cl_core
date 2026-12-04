@@ -17,7 +17,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-dev = ["pytest", "jupyter", "nbformat", "nbconvert", "ipykernel"]
+dev = ["pytest", "pyyaml", "jupyter", "nbformat", "nbconvert", "ipykernel"]
 
 [tool.setuptools.packages.find]
 where = ["src"]

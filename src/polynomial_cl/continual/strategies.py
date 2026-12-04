@@ -94,6 +94,28 @@ class UpdateRestrictions(NamedTuple):
     null_groups: list | None  # [(column slice, basis)] (no current method sets it)
 
 
+def effective_rates(count, base_rate, step_scale):
+    """Per-feature effective rates ``d = eta * m`` (float64) behind a restriction."""
+    rates = np.full(count, float(base_rate))
+    if step_scale is not None:
+        rates = rates * np.asarray(step_scale, dtype=np.float64)
+    return rates
+
+
+def achieved_spectral_bound(restrictions, *, train_x, count, base_rate, step_scale):
+    """``||A N||_2`` of the null basis a restriction actually uses (``stable_cl``).
+
+    ``A = R D^(1/2)`` with the same reference design and effective rates that built the
+    basis; ``0.0`` when there is no restriction (the first experience) or no basis columns.
+    """
+    if restrictions.null_basis is None:
+        return 0.0
+    reference = train_x[restrictions.refs, :count].astype(np.float64)
+    rates = effective_rates(count, base_rate, step_scale)
+    basis = restrictions.null_basis.astype(np.float64)
+    return float(stable_cl.spectral_bound(reference, rates, basis))
+
+
 def update_restrictions(
     method,
     *,
@@ -117,9 +139,7 @@ def update_restrictions(
     check_method(method)
     if method == "ordinary" or not task:
         return UpdateRestrictions(None, None, None, None)
-    rates = np.full(count, float(base_rate))
-    if step_scale is not None:
-        rates = rates * np.asarray(step_scale, dtype=np.float64)
+    rates = effective_rates(count, base_rate, step_scale)
     refs = stored_indices(memory_indices, old_classes, n_ref_per_class)
     ref_design = train_x[refs, :count].astype(np.float64)
     null_basis = stable_cl.null_basis(ref_design, rates).astype(np.float32)

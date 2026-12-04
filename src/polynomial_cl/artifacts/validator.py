@@ -36,7 +36,7 @@ import stat
 
 from . import schema
 
-__all__ = ["BundleError", "check_bundle", "validate_bundle"]
+__all__ = ["BundleError", "check_bundle", "parse_json", "validate_bundle"]
 
 _MISSING = object()
 _HEX_40 = re.compile(r"[0-9a-f]{40}")
@@ -134,7 +134,8 @@ def _no_duplicates(pairs):
     return seen
 
 
-def _parse_json(data):
+def parse_json(data):
+    """Parse UTF-8 JSON bytes strictly: no NaN/Infinity, no duplicate keys."""
     text = data.decode("utf-8")
     return json.loads(
         text,
@@ -151,7 +152,7 @@ def _load_json(file, label, problems):
     try:
         with open(file, "rb") as handle:
             data = handle.read()
-        return _parse_json(data)
+        return parse_json(data)
     except (ValueError, RecursionError, OSError) as error:
         problems.append(f"{label}: not valid JSON ({error})")
         return _MISSING

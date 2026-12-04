@@ -9,12 +9,13 @@ independent of the models, protocols and experiments, and imports only the stand
 """
 
 from .schema import API_GENERATION, SCHEMA_VERSION
-from .validator import BundleError, check_bundle, validate_bundle
+from .validator import BundleError, check_bundle, parse_json, validate_bundle
 
 __all__ = [
     "API_GENERATION",
     "SCHEMA_VERSION",
     "BundleError",
     "check_bundle",
+    "parse_json",
     "validate_bundle",
 ]

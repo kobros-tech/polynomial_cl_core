@@ -47,6 +47,7 @@ from .sampling import DEFAULT_SAMPLING, epoch_sampler
 from .strategies import (
     METHODS,
     N_REF_PER_CLASS,
+    achieved_spectral_bound,
     check_beta,
     check_method,
     update_restrictions,
@@ -453,7 +454,7 @@ def run_condition(
     class_matrix = np.full(
         (n_tasks, 10), np.nan
     )  # accuracy of each class after each experience
-    feature_counts, expansion_changes = [], []
+    feature_counts, expansion_changes, spectral_bounds = [], [], []
     indicators = {k: [] for k in INDICATORS}
     degree_diag = {k: [] for k in DEGREE_DIAGNOSTICS}
     sampling_log = []
@@ -532,6 +533,16 @@ def run_condition(
             base_rate=base_rate,
         )
         scale, null_basis, refs, null_groups = restrictions
+        if method == "relaxed":
+            spectral_bounds.append(
+                achieved_spectral_bound(
+                    restrictions,
+                    train_x=data.train_x,
+                    count=count,
+                    base_rate=base_rate,
+                    step_scale=step_scale,
+                )
+            )
         if diagnostics:
             mark = time.perf_counter()
             old_test = np.flatnonzero(data.test_y < old_classes)
@@ -667,6 +678,9 @@ def run_condition(
         "diagnostics": bool(diagnostics),
         "active_degree_by_task": list(degrees),
         "feature_count_by_task": feature_counts,
+        # ||A N||_2 of the null basis used at each experience (relaxed only; 0.0 where there is
+        # no restriction, i.e. the first experience); None for the ordinary method.
+        "spectral_bound_by_task": spectral_bounds if method == "relaxed" else None,
         "expansion_max_logit_changes": expansion_changes,
         "accuracy_matrix": [
             [float(v) if np.isfinite(v) else None for v in row] for row in matrix
