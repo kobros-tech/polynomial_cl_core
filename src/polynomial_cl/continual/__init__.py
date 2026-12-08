@@ -24,6 +24,7 @@ from .degree_study import (
     run_per_degree_study,
     run_sampling_comparison,
 )
+from .er_mlp import run_er_mlp
 from .experiment import (
     CONDITIONS,
     TASK_ORDER,
@@ -67,6 +68,7 @@ __all__ = [
     "run_comparison",
     "run_condition",
     "run_epoch_robustness",
+    "run_er_mlp",
     "run_joint_comparison",
     "run_joint_reference",
     "run_per_degree_study",

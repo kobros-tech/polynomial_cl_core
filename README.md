@@ -25,6 +25,8 @@ This README describes the structure, protocols and commands. It records no measu
 
 The class-incremental code (`polynomial_cl.continual`) has exactly two update methods, `METHODS = ("ordinary", "relaxed")`. They are chosen with `method=` in Python and with `--experiment methods` or `--methods` on the command line.
 
+ER-MLP (below) is a different _model_, not a third update method: `METHODS`, the study configurations and the schema-2.0 `method` group are unchanged by it.
+
 | method | step | notes |
 | --- | --- | --- |
 | `ordinary` | the rate-weighted gradient step `D G` (`stable_cl.ordinary_step`) | every coefficient moves; takes no `beta` |
@@ -214,6 +216,34 @@ python experiments/per_degree_lr.py --dataset split_mnist --experiment per-degre
 
 Protocol of the per-degree study: every candidate is measured on a 10% validation split (seeds 0-2) for final mean accuracy, mean forgetting and newest-experience accuracy, so accuracy alone never decides. The shared rate is chosen from {0.01, 0.03, 0.1, 0.3, 1, 3, 10, 30}; one degree group at a time is then made 0.25x, 0.5x, 2x or 4x of it; one follow-up vector takes each group's best factor; and all vectors are run on the test set with disjoint seeds 3-9. The Pareto front on (accuracy, forgetting) is recorded for every cell; where one vector is needed, the front member with the largest accuracy minus forgetting is marked `selected` (optionally with a floor `--min-current-accuracy` on newest-experience accuracy). `selected` is a convenience for reading results, not a claim of optimality. Joint (shuffled, all-class) training on the same features is available as `run_joint_reference` and is shown in notebook 01; it has no forgetting.
 
+### ER-MLP baseline (`polynomial_cl.continual.run_er_mlp`)
+
+Experience replay with a small ReLU network, as a secondary baseline for the same protocol. It is a NumPy implementation that takes the projected 16-dimensional inputs themselves, not polynomial features, and shares the protocol with the polynomial head:
+
+- **Model** (`models/mlp.py`): `n_inputs -> hidden[0] -> ... -> 10` with ReLU after every hidden layer and one ten-way softmax head; `hidden=()` is a linear softmax head. Parameters are float32, He-normal for hidden layers, `1/sqrt(fan_in)` for the head, zero biases; the initialisation generator (`SeedSequence([seed, 7919])`) is separate from the batching generators.
+- **Training** (`training/mlp.py`): plain SGD (no momentum, no weight decay) on the batch-mean cross-entropy. Like `fit_task`, the current rows and the replay rows are concatenated into one pool, only the classes introduced so far compete (the head columns of later classes are never read or updated), and the mini-batches come from the same injected `epoch_sampler` (`shuffled` or `class_balanced`), seeded `seed + experience`.
+- **Protocol** (`continual/er_mlp.py`): the task plan is `make_task_plan`, the replay is `replay.stored_indices` (`memory_per_class` stored examples of every earlier class, `replay=False` for the no-replay ablation), and the accuracy matrix, final accuracy and forgetting are those of `run_condition`. Training reads `train_x`/`train_y` only; the evaluation arrays fill the accuracy matrix after each experience. The selection and test roles of a study are the choice of arrays: the fit and validation parts of `holdout_split`, or the training and test data.
+- **Parameters.** `hidden` and `learning_rate` are required: nothing here is tuned, and no value is recommended. `epochs`, `batch_size`, `replay` and `sampling` default to the protocol's.
+
+```python
+from polynomial_cl.continual import make_task_plan, run_er_mlp
+
+tasks, memory = make_task_plan(train_y, seed, 200)
+record = run_er_mlp(
+    train_x,
+    train_y,
+    test_x,
+    test_y,
+    tasks,
+    memory,
+    seed=seed,
+    hidden=(64,),
+    learning_rate=0.1,
+)
+```
+
+The record keeps `run_condition`'s field names where they apply, with `method: "er_mlp"` and `spectral_bound_by_task: None` (no null-space restriction); its run entry (`seed`, `role`, `accuracy_matrix`, `spectral_bound`, `time_s`) satisfies the schema-2.0 run-entry rules. **Not yet part of a study:** a study cell, its manifest `method` group (`schema.METHODS` is `("ordinary", "relaxed")`, with degree-group `base_rates` and `degree_control`) and the `experiments` workflow describe the polynomial methods only. Running ER-MLP as a study therefore needs a decision on the schema, which this change does not make. `tests/test_er_mlp.py` checks the implementation; it measures no performance.
+
 ### How to read the results
 
 - **Training budget and rates.** The defaults (3 epochs, one shared rate 0.1) are a fixed historical protocol, not a tuned or converged setting. Do not treat default-rate results as evidence that one condition is better. Compare conditions only at rates selected **per condition on validation data**, over several seeds, and repeat with several `--epochs` values.
@@ -277,10 +307,12 @@ src/polynomial_cl/
   models/
     binary.py       binary logistic model on the raw float64 2-D monomial map
     multiclass.py   softmax-head semantics: logits, class-eligible prediction, zero-init expansion
+    mlp.py          ER-MLP network: ReLU layers, one ten-way head, masked cross-entropy and gradients
   training/
     binary.py       gradient descent for the binary model (masks, per-coefficient rates, null space)
     multiclass.py   softmax head trainer: class masking, update masks, null-space projection;
                     mini-batch sampling is injected (never imports continual/)
+    mlp.py          plain SGD for the ER-MLP network, same pool/sampler conventions as multiclass.py
   data/
     synthetic.py    target functions (sinusoid, circle), sampling/labelling, the ten-class ring
     mnist.py        offline-capable MNIST loader and the fixed random projection
@@ -293,6 +325,7 @@ src/polynomial_cl/
     experiment.py   protocol, conditions, indicators, summaries, joint reference
     strategies.py   the two update methods (METHODS), beta validation, reference inputs and the
                     null-space restrictions handed to the trainer (the math is stable_cl's)
+    er_mlp.py       run_er_mlp: the ER-MLP baseline on the same plan, replay, sampling and metrics
     degree_control.py degree-control candidates, acquisition constraint, selection rule
     degree_rates.py per-degree rate vectors (validation, degree of every feature)
     replay.py       replay memory: per-class draw and the stored indices every use reads
@@ -326,6 +359,7 @@ Run the scripts as `python experiments/<name>.py` from the repository root. Reus
 - Execution efficiency: `test_lean_mode` (feature construction bit-identical to the previous formula, matching an independent float64 evaluation, correct at chunk boundaries and free of the large temporary array; diagnostics off by default in every function that takes them and opt-in on every command line; `diagnostics=True` learns exactly what the default run learns for every condition and update rule; a default run skips every observing helper and records none of its fields; summaries, study tables and the degree studies for both kinds of run; timings only on request and attributed to the operation they name; the helpers refusing a run without diagnostics) and `test_checkout` (the tests and the experiment scripts import this checkout, and a failing script shows what it printed).
 - Per-degree rates and sampling: `test_per_degree` (vector validation, per-group parameter updates, zero rates, update masks, the relaxed method, expansion, class counts, no future-class draws, reproducibility, accuracy/forgetting, current versus legacy study loading).
 - Stable integration and equivalence: `test_stable_integration` and `test_binary_stable_integration` (the trainers call `stable_cl` with the effective rates; no second copy of the mathematics in `src/`), `test_equivalence_multiclass` and `test_equivalence_binary` (golden fixtures in `tests/golden`, recorded from the former implementation and not regenerated).
+- ER-MLP baseline: `test_er_mlp` (construction and invalid configuration, finite-difference gradients, masking of future classes in the loss, in training and in evaluation, the linear case against `fit_task` draw for draw, replay and memory behaviour across experiences, holdout isolation, seed propagation, records and schema-2.0 run entries).
 - Replay and sampling: `test_replay_sampling` (memory draw and stored-index order, policy-to-sampler mapping, the trainer's injected sampler).
 - Structure: `test_architecture` (import graph without cycles, class-incremental code independent of the binary code, binary/model/trainer code independent of the class-incremental code, entry points not importing each other, no stale imports in source, tests, experiments and notebooks).
 - Result bundles and studies: `test_artifact_bundle` (schema 2.0: every rejection of the validator and the valid cases), `test_study_config` (study validation by stable's rules, expansion, the shipped studies), `test_study_runner` (provenance, verified data, cells run on fake data to validated bundles, the collection check, the command line), `test_spectral_bound_record`, `test_experiments_workflow` (the manual workflow is read-only and consistent with the code).
