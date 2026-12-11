@@ -39,20 +39,23 @@ from ..metrics import forgetting as forgetting_from_matrix
 from ..models.mlp import init_params, logits
 from ..models.multiclass import predict
 from ..training.mlp import fit_task_mlp
+from .experiences import check_task_order, seen_counts
+from .experiences import n_classes as count_classes
 from .experiment import BATCH_SIZE, EPOCHS, TASK_ORDER
 from .replay import stored_indices
 from .sampling import DEFAULT_SAMPLING, epoch_sampler
 
 
-def _accuracy_by_task(params, eval_x, eval_y, n_tasks_seen):
+def _accuracy_by_task(params, eval_x, eval_y, n_tasks_seen, task_order):
     """Accuracy on every experience seen so far (NaN for later ones).
 
     The prediction is the argmax over the classes introduced so far only, the rule of
     ``experiment.accuracy_by_task`` for the polynomial head.
     """
-    accuracy = np.full(len(TASK_ORDER), np.nan)
-    predictions = predict(logits(params, eval_x, 2 * n_tasks_seen))
-    for task, classes in enumerate(TASK_ORDER[:n_tasks_seen]):
+    accuracy = np.full(len(task_order), np.nan)
+    n_seen = seen_counts(task_order)[n_tasks_seen - 1]
+    predictions = predict(logits(params, eval_x, n_seen))
+    for task, classes in enumerate(task_order[:n_tasks_seen]):
         rows = np.isin(eval_y, classes)
         accuracy[task] = np.mean(predictions[rows] == eval_y[rows])
     return accuracy
@@ -74,8 +77,12 @@ def run_er_mlp(
     replay=True,
     sampling=DEFAULT_SAMPLING,
     timings=None,
+    task_order=TASK_ORDER,
 ):
     """Run ER-MLP over every experience; returns a JSON-serialisable record.
+
+    ``task_order`` is the protocol (``experiences``), by default the five two-class
+    experiences; the output width and the accuracy matrix follow from it.
 
     ``task_indices`` and ``memory_indices`` are the two results of ``make_task_plan`` on
     ``train_y`` for this seed, and index ``train_x``. ``hidden`` is the tuple of hidden-layer
@@ -100,7 +107,9 @@ def run_er_mlp(
         )
     if len(train_y) != len(train_x) or len(eval_y) != len(eval_x):
         raise ValueError("every row of train_x and eval_x needs one label")
-    n_tasks = len(TASK_ORDER)
+    task_order = check_task_order(task_order)
+    n_tasks = len(task_order)
+    seen_after = seen_counts(task_order)
     if len(task_indices) != n_tasks:
         raise ValueError(f"task_indices must have one entry per experience ({n_tasks})")
     if not np.isfinite(learning_rate) or learning_rate <= 0:
@@ -109,14 +118,16 @@ def run_er_mlp(
         raise ValueError("epochs and batch_size must be positive")
     use_replay = bool(replay)
     sampler = epoch_sampler(sampling)  # raises on an unknown policy
-    params = init_params(hidden, seed, n_inputs=train_x.shape[1])
+    params = init_params(
+        hidden, seed, n_inputs=train_x.shape[1], n_outputs=count_classes(task_order)
+    )
     eval_features = np.asarray(eval_x, dtype=params.weights[0].dtype)
 
     matrix = np.full((n_tasks, n_tasks), np.nan)
     sampling_log, replay_used = [], []
     spent = {"training": 0.0, "evaluation": 0.0}
     for task, indices in enumerate(task_indices):
-        old_classes = 2 * task
+        old_classes = seen_after[task - 1] if task else 0
         if task and use_replay:
             replay_rows = stored_indices(memory_indices, old_classes)
         else:
@@ -134,7 +145,7 @@ def run_er_mlp(
             learning_rate=learning_rate,
             batch_size=batch_size,
             seed=seed + task,
-            eligible_classes=np.arange(2 * (task + 1)),
+            eligible_classes=np.arange(seen_after[task]),
             epoch_sampler=sampler,
             stats=fit_stats,
         )
@@ -155,7 +166,7 @@ def run_er_mlp(
         )
         mark = time.perf_counter()
         matrix[task, : task + 1] = _accuracy_by_task(
-            params, eval_features, eval_y, task + 1
+            params, eval_features, eval_y, task + 1, task_order
         )[: task + 1]
         spent["evaluation"] += time.perf_counter() - mark
 

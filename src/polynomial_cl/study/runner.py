@@ -31,16 +31,22 @@ from ..continual import (
     make_task_plan,
     run_condition,
 )
+from ..continual.experiences import seen_counts
 from ..continual.experiment import FeatureData
-from ..data.mnist import FILES, load_projected_mnist
+from ..data.registry import get_spec
 from . import provenance
 from .config import StudyConfig
+from .protocol import PROTOCOL_FILE, resolve_protocol
 
 ROLES = schema.ROLES
 
 
 class DatasetError(RuntimeError):
     """The dataset files do not match the checksums of the study."""
+
+
+class ProtocolMismatch(RuntimeError):
+    """What a run did differs from the protocol it is about to be described as."""
 
 
 @dataclass(frozen=True)
@@ -50,6 +56,9 @@ class StudyData:
     selection: FeatureData  # fit part of the training data / its validation part
     test: FeatureData  # the full training data / the test set
     sha256: dict
+    resolved: object = (
+        None  # the ResolvedProtocol the data was relabelled and split with
+    )
 
 
 def file_sha256(path):
@@ -62,13 +71,13 @@ def file_sha256(path):
 
 def load_study_data(config, data_dir, *, download=True):
     """Verified, projected data. Every file must match ``config.dataset['sha256']``."""
-    from ..data.mnist import fetch
-
+    spec = get_spec(config.dataset["id"])
+    resolved = resolve_protocol(config)
     root = Path(data_dir)
     expected = config.dataset["sha256"]
     found = {}
-    for name in FILES.values():
-        path = fetch(root, name) if download else root / name
+    for name in spec.files:
+        path = spec.fetch(root, name) if download else root / name
         if not path.is_file():
             raise DatasetError(f"{path} is missing and downloading is off")
         found[name] = file_sha256(path)
@@ -76,14 +85,21 @@ def load_study_data(config, data_dir, *, download=True):
             raise DatasetError(
                 f"{name}: sha256 {found[name]} does not match the study's {expected[name]}"
             )
-    train_x, train_y, test_x, test_y = load_projected_mnist(
-        root, config.dataset["projection_seed"], download=False
+    train_x, train_y, test_x, test_y = spec.load(root, config.dataset, download=False)
+    # The original labels become the internal ones exactly once, here, from the resolved
+    # protocol; the hold-out uses the resolved fraction and seed.
+    train_y, test_y = resolved.relabel(train_y), resolved.relabel(test_y)
+    fit = holdout_split(
+        train_x,
+        train_y,
+        resolved.validation_fraction,
+        seed=resolved.validation_seed,
     )
-    fit = holdout_split(train_x, train_y, config.protocol["validation_fraction"])
     return StudyData(
         selection=make_feature_data(*fit),
         test=make_feature_data(train_x, train_y, test_x, test_y),
         sha256=found,
+        resolved=resolved,
     )
 
 
@@ -102,14 +118,48 @@ def _run_entry(role, seed, record, seconds):
     }
 
 
-def run_seeds(config, cell, data, role, log):
+def check_executed(record, resolved):
+    """Raise ``ProtocolMismatch`` unless the run did what ``resolved`` says it did.
+
+    The description of a bundle is generated from the resolved protocol; this is the check that
+    the run it describes really used it: matrix size, degrees, and which classes were in the
+    training pool of every experience.
+    """
+    seen = seen_counts(resolved.task_order)
+    if len(record["accuracy_matrix"]) != resolved.n_experiences:
+        raise ProtocolMismatch(
+            "the accuracy matrix does not have one row per experience"
+        )
+    if record["active_degree_by_task"] != list(resolved.degrees):
+        raise ProtocolMismatch(
+            "the degrees the run used differ from the resolved protocol"
+        )
+    for task, log in enumerate(record["sampling_by_task"]):
+        pool = log["pool_sizes_by_class"]
+        support = [c for c, size in enumerate(pool) if size > 0]
+        if len(pool) != resolved.n_classes or support != list(range(seen[task])):
+            raise ProtocolMismatch(
+                f"experience {task}: the training pool does not hold exactly the classes "
+                f"0..{seen[task] - 1} of the resolved protocol"
+            )
+
+
+def run_seeds(config, cell, data, role, log, resolved=None):
     """The run entries of one cell for every seed of ``role``."""
+    resolved = resolved or data.resolved or resolve_protocol(config)
     entries = []
     dataset = data.selection if role == "selection" else data.test
+    memory_per_class = config.replay["memory_per_class"]
     for seed in config.seeds[role]:
         tasks, memory = make_task_plan(
-            dataset.train_y, seed, config.replay["memory_per_class"]
+            dataset.train_y, seed, memory_per_class, resolved.task_order
         )
+        smallest = min(len(rows) for rows in memory.values())
+        if smallest != memory_per_class:
+            raise ProtocolMismatch(
+                f"replay.memory_per_class is {memory_per_class} but a class has only "
+                f"{smallest} training examples; the recorded memory would not be the real one"
+            )
         timings = {}
         record = run_condition(
             config.protocol["condition"],
@@ -127,7 +177,10 @@ def run_seeds(config, cell, data, role, log):
             sampling=config.replay["sampling"],
             degree_control_factors=list(cell.control),
             timings=timings,
+            task_order=resolved.task_order,
+            degrees=resolved.degrees,
         )
+        check_executed(record, resolved)
         entries.append(_run_entry(role, seed, record, timings["total_seconds"]))
         log(
             f"{role} seed {seed}: final accuracy {record['final_mean_accuracy']:.4f}, "
@@ -137,7 +190,10 @@ def run_seeds(config, cell, data, role, log):
     return entries
 
 
-def build_manifest(config, cell, entries, *, sha, stable, workflow, environment, data):
+def build_manifest(
+    config, cell, entries, *, sha, stable, workflow, environment, data, resolved=None
+):
+    resolved = resolved or data.resolved or resolve_protocol(config)
     return {
         "schema_version": schema.SCHEMA_VERSION,
         "api_generation": schema.API_GENERATION,
@@ -152,7 +208,7 @@ def build_manifest(config, cell, entries, *, sha, stable, workflow, environment,
         "protocol": {
             "id": config.protocol["id"],
             "version": config.protocol["version"],
-            "fingerprint": provenance.protocol_fingerprint(config.protocol),
+            "fingerprint": resolved.fingerprint,
         },
         "seeds": {role: list(config.seeds[role]) for role in ROLES},
         "method": {
@@ -185,8 +241,12 @@ def write_checksums(root):
     (root / schema.CHECKSUM_FILE).write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
-def write_bundle(output_root, manifest, log_lines):
-    """Write and validate the bundle; returns its directory (deleted again if invalid)."""
+def write_bundle(output_root, manifest, log_lines, protocol_file=None):
+    """Write and validate the bundle; returns its directory (deleted again if invalid).
+
+    ``protocol_file`` (bytes) becomes ``logs/protocol.json``; it is written as given, so that
+    no platform can translate its newline.
+    """
     name = schema.directory_name(manifest["core_sha"], manifest["workflow"]["run_id"])
     root = Path(output_root) / name
     if root.exists():
@@ -203,6 +263,8 @@ def write_bundle(output_root, manifest, log_lines):
         (root / schema.LOGS_DIR / "run.log").write_text(
             "\n".join(log_lines) + "\n", encoding="utf-8"
         )
+        if protocol_file is not None:
+            (root / schema.LOGS_DIR / PROTOCOL_FILE).write_bytes(protocol_file)
         write_checksums(root)
         check_bundle(root, check_directory_name=True)
     except BaseException:
@@ -223,6 +285,11 @@ def run_cell(
 ):
     """Run one cell over all its seeds and write the validated bundle; returns its path."""
     cell = config.cell(cell_id)
+    resolved = resolve_protocol(config)
+    if data.resolved is not None and data.resolved != resolved:
+        raise ProtocolMismatch(
+            "the data was prepared with a different protocol than the study's"
+        )
     sha = provenance.core_sha(environ=environ)
     stable = provenance.stable_sha()
     workflow = provenance.workflow_info(environ, allow_local=allow_local)
@@ -237,7 +304,7 @@ def run_cell(
     started = time.perf_counter()
     entries = []
     for role in ROLES:
-        entries += run_seeds(config, cell, data, role, record_line)
+        entries += run_seeds(config, cell, data, role, record_line, resolved)
     record_line(f"done in {time.perf_counter() - started:.1f}s")
     manifest = build_manifest(
         config,
@@ -248,5 +315,6 @@ def run_cell(
         workflow=workflow,
         environment=environment,
         data=data,
+        resolved=resolved,
     )
-    return write_bundle(output_root, manifest, lines)
+    return write_bundle(output_root, manifest, lines, resolved.file_bytes())

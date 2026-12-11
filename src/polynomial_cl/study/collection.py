@@ -17,8 +17,8 @@ renamed or swapped artifact is caught.
 from pathlib import Path
 
 from ..artifacts import parse_json, schema, validate_bundle
-from . import provenance
 from .config import StudyConfig
+from .protocol import PROTOCOL_FILE, read_protocol_file, resolve_protocol, sha256_of
 from .runner import file_sha256, stable_tolerance
 
 SAME_ACROSS_BUNDLES = (
@@ -52,12 +52,71 @@ def expected_content(config):
         "protocol": {
             "id": config.protocol["id"],
             "version": config.protocol["version"],
-            "fingerprint": provenance.protocol_fingerprint(config.protocol),
+            "fingerprint": resolve_protocol(config).fingerprint,
         },
         "seeds": {role: list(config.seeds[role]) for role in schema.ROLES},
         "training": dict(config.training),
         "replay": dict(config.replay),
     }
+
+
+def _differences(found, expected, prefix=""):
+    """Paths (two levels deep) at which two resolved sections differ."""
+    if not (isinstance(found, dict) and isinstance(expected, dict)):
+        return [prefix] if found != expected else []
+    paths = []
+    for key in sorted(set(found) | set(expected)):
+        path = f"{prefix}.{key}" if prefix else key
+        if found.get(key) != expected.get(key):
+            deeper = (
+                _differences(found.get(key), expected.get(key), path)
+                if not prefix
+                else []
+            )
+            paths += deeper or [path]
+    return paths
+
+
+def check_protocol_file(folder, resolved):
+    """Problems of ``logs/protocol.json`` against the protocol rebuilt from the study file."""
+    path = Path(folder) / schema.LOGS_DIR / PROTOCOL_FILE
+    if not path.is_file():
+        return [f"{schema.LOGS_DIR}/{PROTOCOL_FILE} is missing"]
+    data = path.read_bytes()
+    try:
+        found = read_protocol_file(data)
+    except ValueError as error:
+        return [f"{schema.LOGS_DIR}/{PROTOCOL_FILE}: {error}"]
+    expected = resolved.file_object()
+    where = f"{schema.LOGS_DIR}/{PROTOCOL_FILE}"
+    problems = []
+    if set(found) != set(expected):
+        problems.append(
+            f"{where} has the keys {sorted(found)}, expected {sorted(expected)}"
+        )
+    try:
+        if found["resolved_sha256"] != sha256_of(found["resolved"]):
+            problems.append(
+                f"{where}: resolved_sha256 does not match its resolved section"
+            )
+    except (KeyError, ValueError):
+        problems.append(f"{where}: resolved section or its checksum is unusable")
+    for section in ("resolved", "description", "resolved_sha256"):
+        if found.get(section) != expected[section]:
+            where_differs = (
+                _differences(found.get(section), expected[section])
+                if section != "resolved_sha256"
+                else []
+            )
+            detail = f" ({', '.join(where_differs)})" if where_differs else ""
+            problems.append(
+                f"{where}: {section} differs from the study's resolved protocol{detail}"
+            )
+    if (
+        not problems and data != resolved.file_bytes()
+    ):  # pragma: no cover - implied above
+        problems.append(f"{where} is not the file the study's protocol produces")
+    return problems
 
 
 def _artifact_cell(name):
@@ -76,8 +135,10 @@ def check_collection(config: StudyConfig, root, *, expected_core_sha=None):
     if not folders:
         return [f"{root}: no bundle folders"]
     wanted = expected_content(config)
+    resolved = resolve_protocol(config)
     seen = {}
     manifests = {}
+    protocol_files = {}
     for folder in folders:
         found = validate_bundle(folder)
         problems += [f"{folder.name}: {p}" for p in found]
@@ -101,6 +162,12 @@ def check_collection(config: StudyConfig, root, *, expected_core_sha=None):
         for key, value in wanted.items():
             if manifest[key] != value:
                 problems.append(f"{folder.name}: {key} differs from the study")
+        found_file = check_protocol_file(folder, resolved)
+        problems += [f"{folder.name}: {p}" for p in found_file]
+        if not found_file:
+            protocol_files[folder.name] = file_sha256(
+                folder / schema.LOGS_DIR / PROTOCOL_FILE
+            )
         if manifest["dataset"]["sha256"] != config.dataset["sha256"]:
             problems.append(f"{folder.name}: dataset checksums differ from the study")
         if manifest["dataset"]["projection_seed"] != config.dataset["projection_seed"]:
@@ -121,6 +188,8 @@ def check_collection(config: StudyConfig, root, *, expected_core_sha=None):
     for key in SAME_ACROSS_BUNDLES:
         if len({_key(m[key]) for m in names}) > 1:
             problems.append(f"bundles disagree on {key}")
+    if len(set(protocol_files.values())) > 1:
+        problems.append(f"bundles disagree on {schema.LOGS_DIR}/{PROTOCOL_FILE}")
     # Different attempts of one run are fine: "re-run failed jobs" mixes them legitimately.
     if len({m["workflow"]["run_id"] for m in names}) > 1:
         problems.append("bundles disagree on workflow.run_id")
@@ -140,6 +209,10 @@ def collection_index(config, root):
         if p.is_dir()
     ]
     first = manifests[0]
+    first_folder = next(p for p in sorted(root.iterdir()) if p.is_dir())
+    protocol_file = read_protocol_file(
+        (first_folder / schema.LOGS_DIR / PROTOCOL_FILE).read_bytes()
+    )
     return {
         "study": config.name,
         "cells": len(manifests),
@@ -148,6 +221,7 @@ def collection_index(config, root):
         "stable_sha": first["stable_sha"],
         "workflow": first["workflow"],
         "protocol": first["protocol"],
+        "resolved_sha256": protocol_file["resolved_sha256"],
         "bundle_checksum_files": {
             p.name: file_sha256(p / schema.CHECKSUM_FILE)
             for p in sorted(root.iterdir())

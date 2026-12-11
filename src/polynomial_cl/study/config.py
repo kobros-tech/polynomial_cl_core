@@ -31,13 +31,19 @@ import stable_cl
 from ..artifacts import parse_json
 from ..continual.degree_control import validate_seed_lists
 from ..continual.degree_rates import N_DEGREE_GROUPS, as_degree_rates
-from ..continual.experiment import CONDITIONS
+from ..continual.experiences import (
+    CONDITIONS,
+    check_balanced_batch_size,
+    check_degrees,
+    derive_task_order,
+)
+from ..continual.features import MAX_DEGREE, n_polynomial_features
 from ..continual.sampling import SAMPLING_POLICIES
 from ..continual.strategies import METHODS
-from ..data.mnist import FILES
+from ..data.registry import SPECS, get_spec
 
 CONFIG_VERSION = "1.0"
-DATASETS = ("split-mnist",)
+DATASETS = tuple(SPECS)  # the datasets of ``polynomial_cl.data.registry``
 
 _NAME = re.compile(r"[a-z0-9][a-z0-9-]*")
 _HEX_64 = re.compile(r"[0-9a-f]{64}")
@@ -56,7 +62,14 @@ TOP_KEYS = (
     "controls",
 )
 PROTOCOL_KEYS = ("id", "version", "condition", "validation_fraction")
+# Optional protocol keys. ``validation_seed`` is the seed of the hold-out split (default 123, the
+# value every existing study uses). The other three describe the experience structure: a legacy
+# dataset (Split MNIST) must not give them, any other dataset must give all of them.
+PROTOCOL_OPTIONAL = ("validation_seed", "class_order", "experience_sizes", "degrees")
+STRUCTURE_KEYS = ("class_order", "experience_sizes", "degrees")
 DATASET_KEYS = ("id", "projection_seed", "sha256")
+# Required for a non-legacy dataset, refused for a legacy one (whose values are fixed in code).
+DATASET_OPTIONAL = ("n_components", "normalization")
 SEEDS_KEYS = ("selection", "test")
 TRAINING_KEYS = ("epochs", "batch_size")
 REPLAY_KEYS = ("memory_per_class", "sampling")
@@ -128,14 +141,14 @@ def _is_real(value):
     )
 
 
-def _group(raw, keys, where):
+def _group(raw, keys, where, optional=()):
     if not isinstance(raw, dict):
         _fail(where, "must be an object")
     for key in keys:
         if key not in raw:
             _fail(where, f"missing key '{key}'")
     for key in raw:
-        if key not in keys:
+        if key not in keys and key not in optional:
             _fail(where, f"unexpected key '{key}'")
     return raw
 
@@ -175,8 +188,51 @@ def _vector(values, where, *, control):
 # ------------------------------------------------------------------ parts
 
 
-def _check_protocol(raw):
-    raw = _group(raw, PROTOCOL_KEYS, "protocol")
+def _int_list(values, where, *, minimum):
+    if not isinstance(values, list) or not values:
+        _fail(where, "must be a non-empty list of integers")
+    if not all(_is_int(v) and v >= minimum for v in values):
+        _fail(where, f"must contain integers >= {minimum} only")
+    return values
+
+
+def _check_degree_label(condition, degrees, where):
+    """A ``condition`` is a label of the degree schedule; the two must not contradict."""
+    if condition == "fixed_linear" and set(degrees) != {1}:
+        _fail(where, "condition 'fixed_linear' means every degree is 1")
+    if condition == "fixed_capacity" and set(degrees) != {MAX_DEGREE}:
+        _fail(where, f"condition 'fixed_capacity' means every degree is {MAX_DEGREE}")
+
+
+def _check_null_space_room(protocol, dataset, n_ref_per_class, methods):
+    """The relaxed update (beta 0) moves only in the null space of the old classes' references.
+
+    That space is empty once the reference inputs (``n_ref_per_class`` per old class) are at
+    least as many as the active features, and then the relaxed method learns nothing in that
+    experience (a protocol with degree 1 at its second experience and ten classes per
+    experience is such a case). A study that would run into it is refused when it is read.
+    Applied to the datasets whose structure is configured; the original Split MNIST studies
+    are unchanged.
+    """
+    if ("relaxed", 0.0) not in methods:
+        return
+    n_old = 0
+    for task, (size, degree) in enumerate(
+        zip(protocol["experience_sizes"], protocol["degrees"])
+    ):
+        features = n_polynomial_features(dataset["n_components"], degree)
+        if n_old and n_ref_per_class * n_old >= features:
+            _fail(
+                "protocol.degrees",
+                f"experience {task}: {n_ref_per_class * n_old} reference inputs but only "
+                f"{features} features at degree {degree}; the null space of the relaxed "
+                "update (beta 0) would be empty and it could learn nothing",
+            )
+        n_old += size
+
+
+def _check_protocol(raw, spec):
+    raw = _group(raw, PROTOCOL_KEYS, "protocol", PROTOCOL_OPTIONAL)
     _text(raw["id"], "protocol.id")
     _text(raw["version"], "protocol.version")
     if raw["condition"] not in CONDITIONS:
@@ -184,23 +240,98 @@ def _check_protocol(raw):
     fraction = raw["validation_fraction"]
     if not (_is_real(fraction) and 0 < fraction < 1):
         _fail("protocol.validation_fraction", "must be a number in (0, 1)")
+    if "validation_seed" in raw and not (
+        _is_int(raw["validation_seed"]) and raw["validation_seed"] >= 0
+    ):
+        _fail("protocol.validation_seed", "must be an integer >= 0")
+    if spec.legacy:
+        for key in ("class_order", "experience_sizes"):
+            if key in raw:
+                _fail(
+                    f"protocol.{key}",
+                    f"is fixed for {spec.id} and cannot be configured",
+                )
+        if "degrees" in raw:
+            try:
+                check_degrees(raw["degrees"], 5)
+            except ValueError as error:
+                _fail("protocol.degrees", str(error))
+            _check_degree_label(raw["condition"], raw["degrees"], "protocol.degrees")
+        return dict(raw)
+    for key in STRUCTURE_KEYS:
+        if key not in raw:
+            _fail(
+                "protocol",
+                f"missing key '{key}': {spec.id} has no default experience structure "
+                "and nothing is inferred for it",
+            )
+    order = _int_list(raw["class_order"], "protocol.class_order", minimum=0)
+    if sorted(order) != list(range(spec.n_classes)):
+        _fail(
+            "protocol.class_order",
+            f"must list every class 0..{spec.n_classes - 1} exactly once",
+        )
+    sizes = _int_list(raw["experience_sizes"], "protocol.experience_sizes", minimum=1)
+    if sum(sizes) != spec.n_classes:
+        _fail("protocol.experience_sizes", f"must sum to {spec.n_classes}")
+    try:
+        check_degrees(raw["degrees"], len(sizes))
+    except ValueError as error:
+        _fail("protocol.degrees", str(error))
+    _check_degree_label(raw["condition"], raw["degrees"], "protocol.degrees")
     return dict(raw)
 
 
+def _check_normalization(raw, channels):
+    raw = _group(raw, ("mean", "std"), "dataset.normalization")
+    for key in ("mean", "std"):
+        values = raw[key]
+        if not (
+            isinstance(values, list)
+            and len(values) == channels
+            and all(_is_real(v) and isinstance(v, float) for v in values)
+        ):
+            _fail(
+                f"dataset.normalization.{key}",
+                f"must be a list of {channels} finite floats (written with a decimal point)",
+            )
+    if not all(0 <= v <= 1 for v in raw["mean"]):
+        _fail("dataset.normalization.mean", "values must lie in [0, 1]")
+    if not all(v > 0 for v in raw["std"]):
+        _fail("dataset.normalization.std", "values must be > 0")
+    return {"mean": list(raw["mean"]), "std": list(raw["std"])}
+
+
 def _check_dataset(raw):
-    raw = _group(raw, DATASET_KEYS, "dataset")
+    raw = _group(raw, DATASET_KEYS, "dataset", DATASET_OPTIONAL)
     if raw["id"] not in DATASETS:
         _fail("dataset.id", f"must be one of {list(DATASETS)}")
+    spec = get_spec(raw["id"])
     seed = raw["projection_seed"]
     if not (_is_int(seed) and seed >= 0):
         _fail("dataset.projection_seed", "must be an integer >= 0")
     sums = raw["sha256"]
-    if not isinstance(sums, dict) or set(sums) != set(FILES.values()):
-        _fail("dataset.sha256", f"must map exactly {sorted(FILES.values())} to hashes")
+    if not isinstance(sums, dict) or set(sums) != set(spec.files):
+        _fail("dataset.sha256", f"must map exactly {sorted(spec.files)} to hashes")
     for name, digest in sums.items():
         if not (isinstance(digest, str) and _HEX_64.fullmatch(digest)):
             _fail(f"dataset.sha256[{name!r}]", "must be 64 lowercase hex characters")
-    return {**raw, "sha256": dict(sums)}
+    out = {**raw, "sha256": dict(sums)}
+    if spec.legacy:
+        for key in DATASET_OPTIONAL:
+            if key in raw:
+                _fail(
+                    f"dataset.{key}", f"is fixed for {spec.id} and cannot be configured"
+                )
+        return out
+    for key in DATASET_OPTIONAL:
+        if key not in raw:
+            _fail("dataset", f"missing key '{key}': {spec.id} has no default for it")
+    n_components = raw["n_components"]
+    if not (_is_int(n_components) and 1 <= n_components <= spec.input_dim):
+        _fail("dataset.n_components", f"must be an integer in 1..{spec.input_dim}")
+    out["normalization"] = _check_normalization(raw["normalization"], 3)
+    return out
 
 
 def _check_seeds(raw):
@@ -339,10 +470,27 @@ def parse_config(raw):
         _fail("replay.sampling", f"must be one of {sorted(SAMPLING_POLICIES)}")
     rates = _check_rates(raw["rates"], methods)
     controls = _check_controls(raw["controls"])
+    dataset = _check_dataset(raw["dataset"])
+    protocol = _check_protocol(raw["protocol"], get_spec(dataset["id"]))
+    if not get_spec(dataset["id"]).legacy:
+        _check_null_space_room(
+            protocol,
+            dataset,
+            _positive_int(raw["n_ref_per_class"], "n_ref_per_class"),
+            methods,
+        )
+    if replay["sampling"] == "class_balanced":
+        sizes = protocol.get("experience_sizes", (2,) * 5)
+        try:
+            check_balanced_batch_size(
+                training["batch_size"], derive_task_order(sizes), replay=True
+            )
+        except ValueError as error:
+            _fail("training.batch_size", str(error))
     return StudyConfig(
         name=name,
-        protocol=_check_protocol(raw["protocol"]),
-        dataset=_check_dataset(raw["dataset"]),
+        protocol=protocol,
+        dataset=dataset,
         seeds=_check_seeds(raw["seeds"]),
         training=dict(training),
         replay=dict(replay),

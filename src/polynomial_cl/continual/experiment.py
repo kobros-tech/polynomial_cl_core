@@ -37,6 +37,18 @@ from .degree_rates import (
     is_identity_control,
     step_scale_for,
 )
+from .experiences import (
+    CONDITIONS,
+    LEGACY_DEGREES,
+    LEGACY_SIZES,
+    check_degrees,
+    check_task_order,
+    derive_task_order,
+    seen_counts,
+)
+from .experiences import (
+    n_classes as count_classes,
+)
 from .features import (
     MAX_DEGREE,
     n_polynomial_features,
@@ -53,14 +65,11 @@ from .strategies import (
     update_restrictions,
 )
 
-# Ten classes arrive in five two-class experiences, in this order.
-TASK_ORDER = ((0, 1), (2, 3), (4, 5), (6, 7), (8, 9))
-CONDITIONS = ("fixed_linear", "expanding", "fixed_capacity")
-DEGREES = {
-    "fixed_linear": (1, 1, 1, 1, 1),
-    "expanding": (1, 2, 3, 3, 3),
-    "fixed_capacity": (MAX_DEGREE,) * 5,
-}
+# The default protocol: ten classes arrive in five two-class experiences, in this order
+# (``((0, 1), (2, 3), (4, 5), (6, 7), (8, 9))``). Any other protocol passes its own
+# ``task_order`` (see ``experiences``); every function below defaults to this one.
+TASK_ORDER = derive_task_order(LEGACY_SIZES)
+DEGREES = LEGACY_DEGREES  # the degrees of the default protocol only
 SUMMARY_METRICS = ("final_mean_accuracy", "final_current_accuracy", "mean_forgetting")
 
 STRATEGY_METRICS = (
@@ -131,13 +140,13 @@ def holdout_split(train_x, train_y, fraction, seed=123):
     return train_x[fit], train_y[fit], train_x[held], train_y[held]
 
 
-def make_task_plan(labels, seed, memory_per_class):
+def make_task_plan(labels, seed, memory_per_class, task_order=TASK_ORDER):
     """Shuffled training indices per experience, and one fixed replay memory per class."""
     if memory_per_class < 1:
         raise ValueError("memory_per_class must be positive")
     rng = np.random.default_rng(seed)
     tasks, memory = [], {}
-    for classes in TASK_ORDER:
+    for classes in check_task_order(task_order):
         indices = np.flatnonzero(np.isin(labels, classes))
         if len(indices) == 0:
             raise ValueError(f"training data is missing task classes {classes}")
@@ -147,17 +156,20 @@ def make_task_plan(labels, seed, memory_per_class):
     return tasks, memory
 
 
-def accuracy_by_task(weights, test_x, test_y, n_tasks_seen, by_class=None):
+def accuracy_by_task(
+    weights, test_x, test_y, n_tasks_seen, by_class=None, task_order=TASK_ORDER
+):
     """Accuracy on every experience seen so far (NaN for later ones).
 
     Predictions are the argmax over the classes introduced so far only. If ``by_class`` (an
-    array of 10 NaNs) is given, it is filled with the per-class accuracy from the same
-    predictions (no extra forward pass); classes not introduced yet stay NaN.
+    array with one NaN per class) is given, it is filled with the per-class accuracy from the
+    same predictions (no extra forward pass); classes not introduced yet stay NaN.
     """
-    accuracy = np.full(len(TASK_ORDER), np.nan)
-    for task, classes in enumerate(TASK_ORDER[:n_tasks_seen]):
+    accuracy = np.full(len(task_order), np.nan)
+    n_seen = seen_counts(task_order)[n_tasks_seen - 1]
+    for task, classes in enumerate(task_order[:n_tasks_seen]):
         rows = np.flatnonzero(np.isin(test_y, classes))
-        predictions = predict(logits(weights, test_x[rows]), 2 * n_tasks_seen)
+        predictions = predict(logits(weights, test_x[rows]), n_seen)
         accuracy[task] = np.mean(predictions == test_y[rows])
         if by_class is not None:
             for c in classes:
@@ -227,8 +239,11 @@ def _record_indicators(
     loss_after,
     step_scale=None,
     null_groups=None,
+    n_seen=None,
+    old_classes=None,
 ):
-    n_seen, old_classes = 2 * (task + 1), 2 * task
+    if n_seen is None:  # the default protocol: two classes per experience
+        n_seen, old_classes = 2 * (task + 1), 2 * task
     used = (slice(None, count), slice(None, n_seen))
     out["train_loss_by_task"].append([loss_before, loss_after])
     out["l1_update_by_task"].append(float(np.abs(weights - before)[used].sum()))
@@ -316,10 +331,22 @@ def _stat(stats, key, group):
 
 
 def _degree_diagnostics(
-    weights, before, data, count, task, group_index, n_active, rates, scale, stats
+    weights,
+    before,
+    data,
+    count,
+    task,
+    group_index,
+    n_active,
+    rates,
+    scale,
+    stats,
+    n_seen=None,
+    old_classes=None,
 ):
     """Per-degree-group diagnostics for one experience (None for inactive degree groups)."""
-    n_seen, old_classes = 2 * (task + 1), 2 * task
+    if n_seen is None:  # the default protocol: two classes per experience
+        n_seen, old_classes = 2 * (task + 1), 2 * task
     seen_test = np.flatnonzero(data.test_y < n_seen)
     old_test = np.flatnonzero(data.test_y < old_classes)
     out = {k: [None] * N_DEGREE_GROUPS for k in DEGREE_DIAGNOSTICS}
@@ -370,8 +397,16 @@ def run_condition(
     degree_control_factors=None,
     diagnostics=False,
     timings=None,
+    task_order=TASK_ORDER,
+    degrees=None,
 ):
     """Run one condition; returns a JSON-serialisable record with the accuracy matrix.
+
+    ``task_order`` is the protocol (``experiences``): the classes of every experience, as
+    internal labels. The output width, the accuracy matrix and the class masking follow from
+    it. The default is the five two-class experiences. ``degrees`` is the polynomial degree
+    active in each experience; omitted, it is the default protocol's table for ``condition``
+    and a ``ValueError`` for any other ``task_order``: a schedule is never inferred.
 
     ``method`` selects the update rule (``METHODS``): ``"ordinary"`` (default, plain
     rate-weighted steps) or ``"relaxed"`` (relaxed null-space steps with relaxation ``beta``
@@ -445,14 +480,25 @@ def run_condition(
     effective_rates = (
         rate_vector if control is None else apply_degree_control(rate_vector, control)
     )
-    degrees = DEGREES[condition]
-    n_tasks = len(degrees)
+    task_order = check_task_order(task_order)
+    n_tasks = len(task_order)
+    seen_after = seen_counts(task_order)
+    n_cls = count_classes(task_order)
+    if degrees is None:
+        if task_order != TASK_ORDER:
+            raise ValueError(
+                "degrees must be given explicitly for a task_order other than the default"
+            )
+        degrees = DEGREES[condition]
+    degrees = check_degrees(degrees, n_tasks)
+    if len(task_indices) != n_tasks:
+        raise ValueError("task_indices must have one entry per experience")
     weights = np.zeros(
-        (n_polynomial_features(data.n_components, degrees[0]), 10), np.float32
+        (n_polynomial_features(data.n_components, degrees[0]), n_cls), np.float32
     )
     matrix = np.full((n_tasks, n_tasks), np.nan)
     class_matrix = np.full(
-        (n_tasks, 10), np.nan
+        (n_tasks, n_cls), np.nan
     )  # accuracy of each class after each experience
     feature_counts, expansion_changes, spectral_bounds = [], [], []
     indicators = {k: [] for k in INDICATORS}
@@ -475,8 +521,8 @@ def run_condition(
             expansion_changes.append(change)
         feature_counts.append(count)
 
-        old_classes = 2 * task
-        n_seen = 2 * (task + 1)
+        old_classes = seen_after[task - 1] if task else 0
+        n_seen = seen_after[task]
         if task and use_replay:
             replay = stored_indices(memory_indices, old_classes)
         else:
@@ -598,6 +644,8 @@ def run_condition(
                 effective,
                 scale,
                 fit_stats,
+                n_seen=n_seen,
+                old_classes=old_classes,
             )
             for key in DEGREE_DIAGNOSTICS:
                 degree_diag[key].append(diag[key])
@@ -633,6 +681,8 @@ def run_condition(
                 cross_entropy(weights, train_x, train_y, n_seen),
                 step_scale=step_scale,
                 null_groups=null_groups,
+                n_seen=n_seen,
+                old_classes=old_classes,
             )
             spent["diagnostics"] += time.perf_counter() - mark
         mark = time.perf_counter()
@@ -642,6 +692,7 @@ def run_condition(
             data.test_y,
             task + 1,
             by_class=class_matrix[task],
+            task_order=task_order,
         )[: task + 1]
         spent["evaluation"] += time.perf_counter() - mark
 
@@ -837,8 +888,9 @@ def run_joint_reference(
     epochs=EPOCHS,
     learning_rate=LEARNING_RATE,
     batch_size=BATCH_SIZE,
+    n_classes=10,
 ):
-    """Conventional shuffled joint training on all ten classes (not a continual-learning run).
+    """Conventional shuffled joint training on all classes (not a continual-learning run).
 
     One softmax head sees every training example of every class at once, with the same
     features, optimiser, rate and batch size as the continual runs; ``epochs`` here counts
@@ -848,10 +900,10 @@ def run_joint_reference(
     if not 1 <= degree <= MAX_DEGREE:
         raise ValueError(f"degree must be between 1 and {MAX_DEGREE}")
     count = n_polynomial_features(data.n_components, degree)
-    weights = np.zeros((count, 10), np.float32)
+    weights = np.zeros((count, n_classes), np.float32)
     labels = data.train_y.astype(np.int64, copy=False)
     empty = np.empty((0, count), np.float32)
-    loss_before = cross_entropy(weights, data.train_x[:, :count], labels, 10)
+    loss_before = cross_entropy(weights, data.train_x[:, :count], labels, n_classes)
     fit_task(
         weights,
         data.train_x[:, :count],
@@ -864,7 +916,9 @@ def run_joint_reference(
         seed=seed,
     )
     predictions = predict(logits(weights, data.test_x[:, :count]))
-    per_class = [float(np.mean(predictions[data.test_y == c] == c)) for c in range(10)]
+    per_class = [
+        float(np.mean(predictions[data.test_y == c] == c)) for c in range(n_classes)
+    ]
     return {
         "degree": degree,
         "seed": seed,
@@ -875,7 +929,7 @@ def run_joint_reference(
         "per_class_accuracy": per_class,
         "train_loss": [
             loss_before,
-            cross_entropy(weights, data.train_x[:, :count], labels, 10),
+            cross_entropy(weights, data.train_x[:, :count], labels, n_classes),
         ],
     }
 

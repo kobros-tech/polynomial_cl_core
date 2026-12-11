@@ -4,6 +4,7 @@
 
     plan              the cell ids of a study (one workflow job per cell)
     verify-data       download the dataset and check its files against the study's checksums
+    inspect-cifar100  print the checksums and channel statistics a CIFAR-100 study file needs
     run-cell          run one cell over all its seeds and write a validated bundle
     check             validate one bundle
     check-collection  check a folder of downloaded bundles against their study
@@ -19,6 +20,7 @@ import sys
 from pathlib import Path
 
 from polynomial_cl.artifacts import validate_bundle
+from polynomial_cl.data.registry import get_spec
 from polynomial_cl.study import (
     ConfigError,
     DatasetError,
@@ -32,7 +34,12 @@ from polynomial_cl.study import (
 
 
 def _add_data(p):
-    p.add_argument("--data-dir", type=Path, default=Path("data/mnist"))
+    p.add_argument(
+        "--data-dir",
+        type=Path,
+        default=None,
+        help="where the dataset files are (default: data/<the study's dataset>)",
+    )
     p.add_argument(
         "--no-download",
         action="store_true",
@@ -49,13 +56,35 @@ def command_plan(args, config):
             handle.write(f"count={len(cells)}\n")
 
 
+def _data_dir(args, config):
+    if args.data_dir is not None:
+        return args.data_dir
+    return Path(get_spec(config.dataset["id"]).default_dir)
+
+
+def command_inspect_cifar100(args, config):
+    """Print the digests and channel statistics a CIFAR-100 study file needs."""
+    from polynomial_cl.data.cifar100 import inspect_archive
+
+    report = inspect_archive(args.archive)
+    print(json.dumps(report, indent=2))
+    if not report["official_md5_match"]:
+        raise SystemExit(
+            "error: this is not the official CIFAR-100 python archive (MD5 differs)"
+        )
+
+
 def command_verify_data(args, config):
-    data = load_study_data(config, args.data_dir, download=not args.no_download)
+    data = load_study_data(
+        config, _data_dir(args, config), download=not args.no_download
+    )
     print(f"dataset files match the study: {sorted(data.sha256)}")
 
 
 def command_run_cell(args, config):
-    data = load_study_data(config, args.data_dir, download=not args.no_download)
+    data = load_study_data(
+        config, _data_dir(args, config), download=not args.no_download
+    )
     bundle = run_cell(
         config, args.cell, args.output, data, allow_local=args.allow_local
     )
@@ -110,6 +139,13 @@ def main(argv=None):
         "--allow-local",
         action="store_true",
         help="outside GitHub Actions: label the bundle local (run id 0)",
+    )
+    p = command("inspect-cifar100", command_inspect_cifar100, config=False)
+    p.add_argument(
+        "--archive",
+        type=Path,
+        required=True,
+        help="the downloaded cifar-100-python.tar.gz",
     )
     p = command("check", command_check, config=False)
     p.add_argument("bundle", type=Path)

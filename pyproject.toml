@@ -46,5 +46,8 @@ docstring-code-format = false
 testpaths = ["tests"]
 pythonpath = ["src"]
 # Executing the notebooks takes minutes, so it is opt-in: `pytest -m slow`.
-addopts = "-m 'not slow'"
-markers = ["slow: executes whole notebooks in a clean kernel (minutes); run with `pytest -m slow`"]
+addopts = "-m 'not slow and not real_data'"
+markers = [
+    "slow: executes whole notebooks in a clean kernel (minutes); run with `pytest -m slow`",
+    "real_data: needs the real CIFAR-100 archive (CIFAR100_ARCHIVE); run with `pytest -m real_data`",
+]

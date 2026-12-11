@@ -186,7 +186,12 @@ def protocol_fingerprint(protocol):
     from the code that runs the protocol, so a change to any of them changes the fingerprint.
     """
     description = {
-        **protocol,
+        # Only the historical keys: optional protocol keys (the hold-out seed, ...) belong to the
+        # resolved protocol of ``study.protocol`` and must not change a legacy fingerprint.
+        **{
+            key: protocol[key]
+            for key in ("id", "version", "condition", "validation_fraction")
+        },
         "task_order": [list(pair) for pair in TASK_ORDER],
         "degrees": list(DEGREES[protocol["condition"]]),
         "n_components": N_COMPONENTS,
