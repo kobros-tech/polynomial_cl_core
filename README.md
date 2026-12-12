@@ -398,6 +398,26 @@ Every bundle records where it came from, and the runner refuses to write one tha
 
 Not decided by the code, and left as explicit choices in the study files: the grid bounds, the seed lists, `beta` (the study lists the values to run; the shipped studies run `beta = 0`), and the MNIST checksums. The four SHA-256 values in the study files were written from the published MNIST archives and could not be checked against a download when the studies were added; the `plan` job verifies them first and a mismatch stops the run, so a wrong value costs one short job. If the job reports a mismatch, compare the downloaded files with their source and correct `dataset.sha256` in both study files. The `degree-control` study is the fixed part of the earlier design (the baseline and the single-degree and example controls); the earlier second stage, which combined the best single-degree factors found in the first, depends on its results and is not part of a fixed study. It would be a second study file written from the first stage's results.
 
+### Running every study on GitHub (both datasets)
+
+Nothing runs automatically. Three workflows are started by hand from the Actions tab, and none of them commits, tunes or summarises anything:
+
+| Workflow | What it does |
+| --- | --- |
+| `experiments.yml` | One study, one run: every cell is its own job, the collection is checked against the study. Unchanged; each study keeps being its own run, so each result collection records this workflow's path and its own run id. |
+| `dispatch-studies.yml` | One click: starts one `experiments.yml` run per shipped study of the chosen dataset (`all`, `split-mnist` or `split-cifar100`). It runs no experiment itself, may only start workflows (it cannot write contents), and refuses to start if the branch moved since it was dispatched, so that all runs of one click use the same commit. |
+| `cifar100-inspect.yml` | Round 0 for CIFAR-100: downloads the official archive on the runner, refuses it unless its MD5 is the official one, and uploads its SHA-256, the channel statistics, the real-archive smoke-test log and a spot-check image. |
+
+GitHub only dispatches a workflow that exists on the default branch (the documentation is not explicit about the case of a workflow that exists only on another branch, so do not rely on it): put `experiments.yml`, `dispatch-studies.yml` and `cifar100-inspect.yml` there, byte-identical to the branch you run, and update the `main` copy of `experiments.yml` whenever its list of studies changes.
+
+The order, with what to send back after each step:
+
+1. **Round 0, once.** Dispatch `cifar100-inspect`. Send the artifact `cifar100-archive-report-<run id>`. With it the CIFAR-100 study files can be completed (the archive's SHA-256 and the channel statistics are measured values that no one should type from memory).
+2. **Round 1.** Dispatch `dispatch-studies` with `all`. Per dataset this starts `primary-comparison` (28 cells) and, for MNIST, `degree-control` (58 cells); the CIFAR-100 `primary-comparison` appears in `configs/` once step 1 is done. Every cell is one job, every run ends with a collection check. Send, for each run, its run URL and the artifacts `core-results-<sha12>-<run id>-…` (one per cell) and `study-index-<run id>`.
+3. **Round 2.** The CIFAR-100 `degree-control` study fixes the per-degree learning rates of each method, and those are selected from the CIFAR-100 `primary-comparison` results, so it cannot be started in round 1. Once the selected rates are known they go into `configs/templates/degree-control-cifar100.template.json` (together with the same two measured values), and `dispatch-studies` starts it.
+
+What is not covered: ER-MLP produces no result bundle yet, because schema 2.0 has no method group for it (its `method` keys, `base_rates` and `degree_control` describe the polynomial methods only); a bundle for it needs a schema decision. The older sampling-policy, epochs and joint-training scripts in `experiments/` are the pre-migration pipeline and are not part of the studies.
+
 ### Other experience structures and CIFAR-100
 
 The protocol is one object, `task_order` (`polynomial_cl.continual.experiences`): the classes of every experience, as consecutive _internal_ labels. The number of classes (the output width), the accuracy-matrix size, the class masking and the replay all follow from it, for the polynomial head and for ER-MLP. The default is the original five experiences of two classes; nothing in the Split MNIST results moves (the default tables are pinned by tests and the protocol fingerprint `0b1be33a…` is unchanged). `run_condition`, `run_er_mlp` and `make_task_plan` take `task_order=`; for any other protocol the polynomial degrees must be passed explicitly (`degrees=`), they are never inferred.

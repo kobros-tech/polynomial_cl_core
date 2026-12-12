@@ -4,6 +4,7 @@
 
     plan              the cell ids of a study (one workflow job per cell)
     verify-data       download the dataset and check its files against the study's checksums
+    list-studies      the shipped studies of a dataset (what dispatch-studies.yml starts)
     inspect-cifar100  print the checksums and channel statistics a CIFAR-100 study file needs
     run-cell          run one cell over all its seeds and write a validated bundle
     check             validate one bundle
@@ -20,7 +21,7 @@ import sys
 from pathlib import Path
 
 from polynomial_cl.artifacts import validate_bundle
-from polynomial_cl.data.registry import get_spec
+from polynomial_cl.data.registry import SPECS, get_spec
 from polynomial_cl.study import (
     ConfigError,
     DatasetError,
@@ -60,6 +61,15 @@ def _data_dir(args, config):
     if args.data_dir is not None:
         return args.data_dir
     return Path(get_spec(config.dataset["id"]).default_dir)
+
+
+def command_list_studies(args, config):
+    """Print the name of every shipped study (``configs/*.json``) of a dataset, one per line."""
+    for path in sorted(
+        (Path(__file__).resolve().parents[1] / "configs").glob("*.json")
+    ):
+        if args.dataset == "all" or load_config(path).dataset["id"] == args.dataset:
+            print(path.stem)
 
 
 def command_inspect_cifar100(args, config):
@@ -140,6 +150,8 @@ def main(argv=None):
         action="store_true",
         help="outside GitHub Actions: label the bundle local (run id 0)",
     )
+    p = command("list-studies", command_list_studies, config=False)
+    p.add_argument("--dataset", choices=["all", *sorted(SPECS)], default="all")
     p = command("inspect-cifar100", command_inspect_cifar100, config=False)
     p.add_argument(
         "--archive",

@@ -1,0 +1,51 @@
+name: dispatch-studies
+
+# Manual only. One click starts every run a dataset needs: it dispatches experiments.yml once per
+# shipped study (configs/*.json) of the chosen dataset. It runs no experiment itself. Each study
+# stays its own run of experiments.yml, so every result collection keeps its own artifacts and
+# records experiments.yml as its workflow, exactly as if it had been dispatched by hand.
+#
+# The runs use the branch this workflow was dispatched on. The step below refuses to start if
+# that branch has moved since, so that every run of one dispatch uses the same commit.
+#
+# Round 1 starts what exists; the CIFAR-100 degree-control study is added to configs/ only after
+# the CIFAR-100 primary-comparison results are in (its rates are selected from them).
+
+on:
+  workflow_dispatch:
+    inputs:
+      dataset:
+        description: Which studies to start
+        required: true
+        type: choice
+        options:
+          - all
+          - split-mnist
+          - split-cifar100
+
+permissions:
+  contents: read
+
+jobs:
+  dispatch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    # The only job that may start other workflows; it cannot write contents.
+    permissions:
+      actions: write
+      contents: read
+    env:
+      DATASET: ${{ inputs.dataset }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install the package
+        run: python -m pip install -e .
+      - name: Check that the branch has not moved since this workflow was dispatched
+        run: test "$(git ls-remote origin "$GITHUB_REF" | cut -f1)" = "$GITHUB_SHA"
+      - name: Start one run of experiments.yml per study
+        run: bash experiments/dispatch_studies.sh "$DATASET"
