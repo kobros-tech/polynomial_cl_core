@@ -1,0 +1,51 @@
+name: cifar100-inspect
+
+# Manual only, read-only. Measures what a CIFAR-100 study file needs and cannot be known without
+# the real archive: it downloads the official archive on the runner, refuses it unless its MD5 is
+# the official one, and reports its SHA-256 and the channel statistics of the training images. It
+# then runs the opt-in real-archive smoke test of the loader and keeps one image per class of
+# eight classes for a person to look at (a program cannot check the channel order).
+#
+# Nothing is committed and no study is run. Download the artifact and put the two measured
+# values into the CIFAR-100 study files (configs/templates/).
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      CIFAR100_ARCHIVE: data/cifar100/cifar-100-python.tar.gz
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install the package and the test dependencies
+        run: python -m pip install -e ".[dev]"
+      - name: Download the archive
+        run: python -c "from pathlib import Path; from polynomial_cl.data.cifar100 import fetch; print(fetch(Path('data/cifar100')))"
+      - name: Report the digests and channel statistics (only an official archive is parsed)
+        run: python experiments/study.py inspect-cifar100 --archive "$CIFAR100_ARCHIVE" > cifar100-report.json
+      - name: Show the report
+        run: cat cifar100-report.json
+      - name: Smoke-test the loader on the real archive
+        shell: bash
+        run: python -m pytest -m real_data tests/test_cifar100_real_archive.py -s -p no:cacheprovider 2>&1 | tee cifar100-smoke.log
+      - name: Upload the report, the log and the spot-check image
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: cifar100-archive-report-${{ github.run_id }}
+          path: |
+            cifar100-report.json
+            cifar100-smoke.log
+            data/cifar100/cifar100-spotcheck.png
+          if-no-files-found: warn
+          retention-days: 90

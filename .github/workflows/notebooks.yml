@@ -1,0 +1,31 @@
+name: notebooks
+
+# Executes both notebooks top to bottom in a clean kernel (several minutes). It is a separate
+# workflow so the fast `tests` job stays fast; it runs on the same triggers as `tests` and `lint`.
+# Split MNIST cells run when the data can be downloaded. It can also be dispatched by hand.
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: notebooks-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  execute:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install project and notebook dependencies
+        run: python -m pip install -e ".[dev]"
+      - name: Execute the notebooks in a clean kernel
+        run: python -m pytest -m slow

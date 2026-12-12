@@ -1,0 +1,126 @@
+name: experiments
+
+# Manual only. This workflow runs a study from configs/ and produces its result bundles; it never
+# runs on push or pull request. A person dispatches it from the Actions tab and picks the study.
+#
+#   plan     verifies the dataset checksums once (so a bad pin fails before any cell starts) and
+#            lists the study's cells
+#   run      one job per cell: checks the checkout and the stable pin, runs the cell over all its
+#            seeds, validates the bundle, and uploads it as its own artifact
+#   collect  downloads every bundle and checks them against the study and against each other:
+#            every planned cell exactly once, same revisions, same protocol, same data
+#
+# The result bundles (schema 2.0, polynomial_cl.artifacts) are the only output. Nothing is
+# committed, tuned or summarised here; selection and aggregation belong to the consumer.
+
+on:
+  workflow_dispatch:
+    inputs:
+      study:
+        description: Study file in configs/ (without .json)
+        required: true
+        type: choice
+        options:
+          - primary-comparison
+          - degree-control
+
+permissions:
+  contents: read
+
+env:
+  # The BLAS thread count is part of every bundle's record; pin it before Python starts.
+  OPENBLAS_NUM_THREADS: "1"
+  OMP_NUM_THREADS: "1"
+  MKL_NUM_THREADS: "1"
+  STUDY: configs/${{ inputs.study }}.json
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    outputs:
+      cells: ${{ steps.plan.outputs.cells }}
+      count: ${{ steps.plan.outputs.count }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install the package and the pinned stable revision
+        run: python -m pip install -e .
+      - name: Check the dataset files against the study's checksums
+        run: python experiments/study.py verify-data --config "$STUDY"
+      - name: List the cells
+        id: plan
+        run: python experiments/study.py plan --config "$STUDY" --github-output
+
+  run:
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix:
+        cell: ${{ fromJSON(needs.plan.outputs.cells) }}
+    env:
+      CELL: ${{ matrix.cell }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install the package and the pinned stable revision
+        run: python -m pip install -e .
+      - name: Check the checked-out revision and the stable pin
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          python -c "from polynomial_cl.study.provenance import stable_sha; print('stable', stable_sha())"
+      - name: Run the cell and write its validated bundle
+        run: python experiments/study.py run-cell --config "$STUDY" --cell "$CELL" --output bundles
+      - name: Name the artifact after the bundle and the cell
+        id: name
+        run: |
+          bundle="$(ls bundles)"
+          test "$(ls bundles | wc -l)" = 1
+          echo "bundle=bundles/$bundle" >> "$GITHUB_OUTPUT"
+          echo "artifact=$bundle-$CELL" >> "$GITHUB_OUTPUT"
+      - name: Upload the bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.name.outputs.artifact }}
+          path: ${{ steps.name.outputs.bundle }}
+          if-no-files-found: error
+          retention-days: 90
+
+  collect:
+    needs: [plan, run]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install the package and the pinned stable revision
+        run: python -m pip install -e .
+      - name: Download every bundle
+        uses: actions/download-artifact@v4
+        with:
+          pattern: core-results-*
+          path: collected
+      - name: Check the collection against the study
+        run: >
+          python experiments/study.py check-collection
+          --config "$STUDY" --root collected --core-sha "$GITHUB_SHA"
+          --index-output index.json
+      - name: Upload the index of the collection
+        uses: actions/upload-artifact@v4
+        with:
+          name: study-index-${{ github.run_id }}
+          path: index.json
+          if-no-files-found: error
+          retention-days: 90
