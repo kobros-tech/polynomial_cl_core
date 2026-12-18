@@ -409,6 +409,210 @@ def test_assembly_accepts_the_directory_names_the_reusable_workflow_uploads(
     )  # the directory name is only a label; the record's own identity decides
 
 
+# ------------------------------------------------------------------ separate runners
+
+KERNEL_A = "Linux-6.11.0-1018-azure-x86_64-with-glibc2.39"
+KERNEL_B = "Linux-6.14.0-1012-azure-x86_64-with-glibc2.39"
+KERNEL_C = "Linux-6.8.0-1030-azure-x86_64-with-glibc2.39"
+
+
+def on_runners(seeds, platforms, cell=CELL):
+    """Give every seed record of ``cell`` the platform of the runner it is said to have run on."""
+    for (role, seed), text in zip(SEEDS, platforms):
+        rewrite_execution(
+            seeds / seed_dir(role, seed, cell), environment={"platform": text}
+        )
+
+
+def snapshot(root):
+    return {
+        p.relative_to(root).as_posix(): p.read_bytes()
+        for p in sorted(root.rglob("*"))
+        if p.is_file()
+    }
+
+
+def test_seed_jobs_on_separate_runners_with_different_kernels_assemble(
+    config, data, tmp_path
+):
+    seeds = write_records(config, data, tmp_path / "s")
+    on_runners(seeds, [KERNEL_A, KERNEL_B, KERNEL_C])
+    before = snapshot(seeds)
+    bundle = assemble(config, seeds, tmp_path / "out")
+    assert validate_bundle(bundle) == []  # a cell bundle: its name carries the cell
+    assert snapshot(seeds) == before  # no seed record was rewritten
+
+
+def test_every_seed_keeps_its_complete_environment_in_the_bundle(
+    config, data, tmp_path
+):
+    seeds = write_records(config, data, tmp_path / "s")
+    platforms = [KERNEL_A, KERNEL_B, KERNEL_C]
+    on_runners(seeds, platforms)
+    bundle = assemble(config, seeds, tmp_path / "out")
+    kept = {}
+    for role, seed in SEEDS:
+        path = bundle / "logs" / "seeds" / f"{role}-{seed}.execution.json"
+        kept[(role, seed)] = json.loads(path.read_text())["environment"]
+    assert [
+        e["platform"] for e in kept.values()
+    ] == platforms  # each runner's own string
+    for (role, seed), environment in kept.items():
+        original = json.loads(
+            (seeds / seed_dir(role, seed) / "execution.json").read_text()
+        )["environment"]
+        assert environment == original  # all four fields, untouched
+        assert set(environment) == set(schema.ENVIRONMENT_KEYS)
+    # the manifest describes the reference record; the per-seed truth is in logs/seeds
+    manifest = json.loads((bundle / "manifest.json").read_text())
+    assert manifest["environment"] == kept[SEEDS[0]]
+
+
+def test_a_collection_of_cells_from_separate_runners_passes_the_collection_check(
+    config, data, tmp_path
+):
+    root = tmp_path / "collection"
+    root.mkdir()
+    for cell in (CELL, OTHER):
+        seeds = write_records(config, data, tmp_path / f"s-{cell}", cell=cell)
+        on_runners(seeds, [KERNEL_A, KERNEL_B, KERNEL_C], cell=cell)
+        assemble(config, seeds, root, cell=cell)
+    assert check_collection(config, root, expected_core_sha=SHA) == []
+
+
+GENUINE = [
+    ("python", {"python": "9.9.9"}),
+    ("numpy", {"numpy": "0.0.1"}),
+    ("blas_threads", {"blas_threads": 4}),
+    ("machine", {"platform": "Linux-6.11.0-1018-azure-aarch64-with-glibc2.39"}),
+    ("libc", {"platform": "Linux-6.8.0-1018-azure-x86_64-with-glibc2.35"}),
+    ("system", {"platform": "Darwin-23.5.0-x86_64-i386-64bit"}),
+]
+
+
+@pytest.mark.parametrize(("field", "change"), GENUINE, ids=[g[0] for g in GENUINE])
+def test_a_genuine_runtime_or_software_mismatch_is_still_refused_by_assembly(
+    config, data, tmp_path, field, change
+):
+    seeds = write_records(config, data, tmp_path / "s")
+    on_runners(
+        seeds, [KERNEL_A, KERNEL_A, KERNEL_B]
+    )  # compatible differences are present too
+    rewrite_execution(seeds / seed_dir("test", 1), environment=change)
+    with pytest.raises(SeedRecordError, match=rf"another environment.*{field}"):
+        assemble(config, seeds, tmp_path / "out")
+    assert not (tmp_path / "out").exists()
+
+
+def test_the_refusal_names_the_reference_record_and_both_values(config, data, tmp_path):
+    seeds = write_records(config, data, tmp_path / "s")
+    on_runners(seeds, [KERNEL_A, KERNEL_A, KERNEL_A])
+    rewrite_execution(seeds / seed_dir("test", 1), environment={"numpy": "0.0.1"})
+    reference = json.loads(
+        (seeds / seed_dir("selection", 0) / "execution.json").read_text()
+    )["environment"]["numpy"]
+    with pytest.raises(SeedRecordError) as error:
+        assemble(config, seeds, tmp_path / "out")
+    message = str(error.value)
+    assert message.startswith(
+        "test seed 1: ran in another environment than selection seed 0"
+    )
+    assert f"numpy: {reference!r} != '0.0.1'" in message
+    assert "platform" not in message  # the kernel-free fields were not the difference
+
+
+@pytest.mark.parametrize(("field", "change"), GENUINE, ids=[g[0] for g in GENUINE])
+def test_a_genuine_mismatch_inside_a_collected_bundle_is_still_reported(
+    config, collection, field, change
+):
+    def edit(directory):
+        path = directory / "test-1.execution.json"
+        execution = json.loads(path.read_text())
+        execution["environment"].update(change)
+        path.write_text(json.dumps(execution))
+
+    problems = problems_after(config, collection, CELL, edit)
+    assert any(
+        "environment differs from the bundle" in p and field in p and "test-1" in p
+        for p in problems
+    ), problems
+
+
+def test_a_kernel_only_difference_inside_a_collected_bundle_is_accepted(
+    config, collection
+):
+    def edit(directory):
+        path = directory / "test-1.execution.json"
+        execution = json.loads(path.read_text())
+        execution["environment"]["platform"] = KERNEL_C
+        path.write_text(json.dumps(execution))
+
+    assert problems_after(config, collection, CELL, edit) == []
+
+
+# ------------------------------------------------------------------ the diagnostic command
+
+
+def environments(seeds):
+    result = run_python(
+        Path(__file__).parents[1] / "experiments" / "study.py",
+        "environments",
+        "--seeds",
+        seeds,
+        check=False,
+    )
+    report = json.loads(result.stdout) if result.stdout.strip() else None
+    return result, report
+
+
+def test_the_diagnostic_reports_a_kernel_only_difference_as_machine_metadata(
+    config, data, tmp_path
+):
+    seeds = write_records(config, data, tmp_path / "s")
+    on_runners(seeds, [KERNEL_A, KERNEL_B, KERNEL_C])
+    before = snapshot(seeds)
+    result, report = environments(seeds)
+    assert result.returncode == 0, result.stderr
+    assert report["records"] == 3 and report["compatible"] is True
+    assert report["identity_differs_in"] == []
+    assert report["differs_only_as_machine_metadata"] == ["platform"]
+    assert report["complete_record"]["platform"]["distinct"] == 3
+    assert report["compatibility_identity"]["machine"]["distinct"] == 1
+    assert snapshot(seeds) == before  # read-only
+
+
+def test_the_diagnostic_names_the_fields_that_make_assembly_refuse(
+    config, data, tmp_path
+):
+    seeds = write_records(config, data, tmp_path / "s")
+    on_runners(seeds, [KERNEL_A, KERNEL_B, KERNEL_A])
+    rewrite_execution(seeds / seed_dir("test", 2), environment={"numpy": "0.0.1"})
+    result, report = environments(seeds)
+    assert result.returncode != 0
+    assert report["compatible"] is False
+    assert report["identity_differs_in"] == ["numpy"]
+    assert report["differs_only_as_machine_metadata"] == ["platform"]
+    assert "numpy" in result.stderr
+
+
+def test_the_diagnostic_does_not_call_the_platform_metadata_when_libc_differs(
+    config, data, tmp_path
+):
+    seeds = write_records(config, data, tmp_path / "s")
+    on_runners(
+        seeds, [KERNEL_A, KERNEL_A, "Linux-6.8.0-1018-azure-x86_64-with-glibc2.35"]
+    )
+    _, report = environments(seeds)
+    assert report["identity_differs_in"] == ["libc"]
+    assert report["differs_only_as_machine_metadata"] == []
+
+
+def test_the_diagnostic_needs_records_to_report_on(tmp_path):
+    (tmp_path / "empty").mkdir()
+    result, _ = environments(tmp_path / "empty")
+    assert result.returncode != 0 and "no seed records" in result.stderr
+
+
 def test_a_bundle_keeps_the_identity_and_the_log_of_every_seed_job(
     config, data, tmp_path
 ):

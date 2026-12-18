@@ -336,7 +336,8 @@ def _latest_records(config, cell, seed_root):
 
 def _check_consistent(config, records, sha, stable, workflow, resolved):
     """The seed records of one cell must come from one run, one checkout, one environment."""
-    first = next(iter(records.values())).execution
+    (first_key, first_record), *_ = records.items()
+    first = first_record.execution
     for (role, seed), record in records.items():
         execution = record.execution
         where = f"{role} seed {seed}"
@@ -348,8 +349,17 @@ def _check_consistent(config, records, sha, stable, workflow, resolved):
             raise SeedRecordError(f"{where}: ran with another stable revision")
         if execution["workflow"]["run_id"] != workflow["run_id"]:
             raise SeedRecordError(f"{where}: belongs to another workflow run")
-        if execution["environment"] != first["environment"]:
-            raise SeedRecordError(f"{where}: ran in another environment")
+        # The seed jobs run on separate machines: compare what makes a result comparable (Python,
+        # NumPy, BLAS threads, OS, architecture, libc), not the machine's kernel release. Every
+        # record keeps its complete environment either way.
+        differences = provenance.environment_differences(
+            first["environment"], execution["environment"]
+        )
+        if differences:
+            raise SeedRecordError(
+                f"{where}: ran in another environment than {first_key[0]} seed "
+                f"{first_key[1]} ({provenance.describe_differences(differences)})"
+            )
         if execution["dataset_sha256"] != config.dataset["sha256"]:
             raise SeedRecordError(f"{where}: dataset checksums differ from the study")
         if execution["protocol_fingerprint"] != resolved.fingerprint:

@@ -14,7 +14,10 @@ from claiming something that is not true.
   URL and path ``"local"``), which no real-run verification accepts.
 * ``environment``: Python, NumPy, platform and the BLAS thread count. The thread count must be
   pinned before the process starts (``OPENBLAS_NUM_THREADS``, ``OMP_NUM_THREADS`` and
-  ``MKL_NUM_THREADS`` equal where set); it is read, never assumed.
+  ``MKL_NUM_THREADS`` equal where set); it is read, never assumed. Every seed record keeps the
+  complete record. Seed jobs run on separate machines, so two records are one environment when
+  their ``environment_identity`` is equal (see there), not when the whole record is equal: the
+  kernel release inside ``platform`` is machine metadata and differs between runners of one image.
 
 Nothing here verifies GitHub itself: that the run exists and ran this workflow is the job of the
 consumer's provenance check.
@@ -176,6 +179,65 @@ def environment_info(environ=None):
         "platform": platform.platform(),
         "blas_threads": blas_threads(environ),
     }
+
+
+def _linux_platform(text):
+    """``(system, machine, libc)`` of a ``platform.platform()`` string on Linux, else ``None``.
+
+    ``Linux-6.11.0-1018-azure-x86_64-with-glibc2.39`` is system ``Linux``, kernel release
+    ``6.11.0-1018-azure``, machine ``x86_64`` and libc ``glibc2.39`` (empty if none is named).
+    Anything that is not recognisably this format is not parsed.
+    """
+    if not isinstance(text, str):
+        return None
+    left, _, libc = text.rpartition("-with-") if "-with-" in text else (text, "", "")
+    parts = left.split("-")
+    if len(parts) < 3 or parts[0] != "Linux" or not all(parts):
+        return None
+    return parts[0], parts[-1], libc
+
+
+# What the environment must agree on for two records to be one environment. The full record
+# (``python``, ``numpy``, ``platform``, ``blas_threads``) stays in every seed record; only the
+# kernel release is left out of the comparison, because it is descriptive machine metadata.
+IDENTITY_KEYS = ("python", "numpy", "blas_threads")
+
+
+def environment_identity(environment):
+    """The part of an environment record that must be equal for the records to be compatible.
+
+    * ``python``, ``numpy`` and ``blas_threads`` exactly (full versions, no rounding).
+    * From a Linux ``platform`` string: ``system``, ``machine`` (the architecture) and ``libc``
+      (the C library and its version, which carries the math library), but not the kernel
+      release, which differs between virtual machines of one runner image.
+    * A ``platform`` that is not recognisably Linux is compared as the whole string, so nothing
+      is ignored that cannot be understood.
+
+    A record with a missing field keeps ``None`` there, so it never equals a complete one.
+    """
+    environment = environment if isinstance(environment, dict) else {}
+    identity = {key: environment.get(key) for key in IDENTITY_KEYS}
+    text = environment.get("platform")
+    parsed = _linux_platform(text)
+    if parsed is None:
+        identity["platform"] = text
+    else:
+        identity["system"], identity["machine"], identity["libc"] = parsed
+    return identity
+
+
+def environment_differences(first, other):
+    """``[(field, first, other)]`` of the compatibility identity on which two records disagree."""
+    a, b = environment_identity(first), environment_identity(other)
+    return [
+        (key, a.get(key), b.get(key))
+        for key in sorted(set(a) | set(b))
+        if a.get(key) != b.get(key)
+    ]
+
+
+def describe_differences(differences):
+    return "; ".join(f"{key}: {a!r} != {b!r}" for key, a, b in differences)
 
 
 def protocol_fingerprint(protocol):

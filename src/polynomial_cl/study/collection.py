@@ -17,6 +17,7 @@ renamed or swapped artifact is caught.
 from pathlib import Path
 
 from ..artifacts import parse_json, schema, validate_bundle
+from . import provenance
 from .config import StudyConfig
 from .protocol import PROTOCOL_FILE, read_protocol_file, resolve_protocol, sha256_of
 from .runner import EXECUTION_FORMAT, SEEDS_DIR, file_sha256, stable_tolerance
@@ -106,7 +107,17 @@ def check_seed_executions(folder, manifest, cell, config):
             problems.append(f"{where}: must be an object")
             continue
         for key, value in expected.items():
-            if execution.get(key) != value:
+            if key == "environment":
+                # separate runners: the compatibility identity, not the machine's kernel release
+                differences = provenance.environment_differences(
+                    value, execution.get(key)
+                )
+                if differences:
+                    problems.append(
+                        f"{where}: environment differs from the bundle "
+                        f"({provenance.describe_differences(differences)})"
+                    )
+            elif execution.get(key) != value:
                 problems.append(f"{where}: {key} differs from the bundle")
         workflow = execution.get("workflow")
         if (

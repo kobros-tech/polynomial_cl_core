@@ -7,6 +7,7 @@ used and no experiment of the project is run.
 """
 
 import json
+import platform
 import shutil
 import subprocess
 from pathlib import Path
@@ -254,6 +255,105 @@ def test_the_environment_record_has_the_four_fields():
         and info["numpy"]
         and info["platform"]
     )
+
+
+AZURE = "Linux-6.11.0-1018-azure-x86_64-with-glibc2.39"
+RECORD = {"python": "3.12.8", "numpy": "2.2.1", "platform": AZURE, "blas_threads": 1}
+
+
+def differing(other, base=RECORD):
+    return [d[0] for d in provenance.environment_differences(base, {**base, **other})]
+
+
+def test_runners_that_differ_only_in_the_kernel_release_are_one_environment():
+    other = {"platform": "Linux-6.14.0-1012-azure-x86_64-with-glibc2.39"}
+    assert differing(other) == []
+    assert provenance.environment_identity(RECORD) == provenance.environment_identity(
+        {**RECORD, **other}
+    )
+    assert provenance.environment_identity(RECORD) == {
+        "python": "3.12.8",
+        "numpy": "2.2.1",
+        "blas_threads": 1,
+        "system": "Linux",
+        "machine": "x86_64",
+        "libc": "glibc2.39",
+    }
+
+
+@pytest.mark.parametrize(
+    ("change", "fields"),
+    [
+        ({"python": "3.12.9"}, ["python"]),  # a patch release is another interpreter
+        ({"python": "3.13.0"}, ["python"]),
+        ({"numpy": "2.2.2"}, ["numpy"]),
+        ({"numpy": "1.26.4"}, ["numpy"]),
+        ({"blas_threads": 2}, ["blas_threads"]),
+        (
+            {"platform": "Linux-6.11.0-1018-azure-aarch64-with-glibc2.39"},
+            ["machine"],
+        ),
+        (
+            {"platform": "Linux-6.8.0-1018-azure-x86_64-with-glibc2.35"},
+            ["libc"],
+        ),
+        (
+            {"platform": "Linux-6.11.0-1018-azure-x86_64-with-musl1.2"},
+            ["libc"],
+        ),
+        ({"platform": "Linux-6.11.0-1018-azure-x86_64"}, ["libc"]),
+        (
+            {"platform": "Darwin-23.5.0-x86_64-i386-64bit"},
+            ["libc", "machine", "platform", "system"],
+        ),
+    ],
+)
+def test_a_software_or_runtime_difference_is_never_ignored(change, fields):
+    assert differing(change) == fields
+
+
+def test_the_platform_is_compared_whole_when_it_is_not_a_recognisable_linux_string():
+    mac = {**RECORD, "platform": "macOS-14.5-arm64-arm-64bit"}
+    assert provenance.environment_differences(mac, dict(mac)) == []
+    other = {
+        **mac,
+        "platform": "macOS-14.6-arm64-arm-64bit",
+    }  # nothing is parsed, so nothing
+    assert [d[0] for d in provenance.environment_differences(mac, other)] == [
+        "platform"
+    ]  # may be ignored
+    for text in ("Linux", "Linux-x86_64", "Linux--x86_64", "", None, 3):
+        bad = {**RECORD, "platform": text}
+        assert provenance.environment_differences(bad, dict(bad)) == []
+        assert provenance.environment_differences(RECORD, bad) != []
+
+
+def test_an_incomplete_or_malformed_environment_never_equals_a_complete_one():
+    for broken in ({}, {"python": "3.12.8"}, None, "linux", [RECORD]):
+        assert provenance.environment_differences(RECORD, broken)
+        assert provenance.environment_differences(broken, RECORD)
+    assert provenance.environment_differences(RECORD, dict(RECORD)) == []
+
+
+def test_the_difference_report_names_the_field_and_both_values():
+    text = provenance.describe_differences(
+        provenance.environment_differences(RECORD, {**RECORD, "numpy": "2.3.0"})
+    )
+    assert text == "numpy: '2.2.1' != '2.3.0'"
+
+
+def test_the_environment_record_itself_is_unchanged_and_complete():
+    info = provenance.environment_info(THREADS)
+    assert set(info) == set(schema.ENVIRONMENT_KEYS)  # nothing added, nothing dropped
+    assert (
+        info["platform"] == platform.platform()
+    )  # the full string, kernel release included
+
+
+@pytest.mark.skipif(platform.system() != "Linux", reason="parses the Linux format")
+def test_this_machines_own_platform_string_is_understood():
+    system, machine, _ = provenance._linux_platform(platform.platform())
+    assert (system, machine) == ("Linux", platform.machine())
 
 
 def test_the_protocol_fingerprint_follows_the_protocol():

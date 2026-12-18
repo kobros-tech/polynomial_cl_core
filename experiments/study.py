@@ -8,6 +8,7 @@
     assemble          assemble the bundles of the cells whose seed records are all present
     run-cell          run one cell over all its seeds in one process and write its bundle
     list-studies      the shipped studies of a dataset (what dispatch-studies.yml runs)
+    environments      how the environments of downloaded seed records differ, field by field
     inspect-cifar100  print the checksums and channel statistics a CIFAR-100 study file needs
     check             validate one bundle
     check-collection  check a folder of downloaded bundles against their study
@@ -22,7 +23,7 @@ import os
 import sys
 from pathlib import Path
 
-from polynomial_cl.artifacts import validate_bundle
+from polynomial_cl.artifacts import parse_json, schema, validate_bundle
 from polynomial_cl.data.registry import SPECS, get_spec
 from polynomial_cl.study import (
     ConfigError,
@@ -83,6 +84,76 @@ def command_list_studies(args, config):
     ):
         if args.dataset == "all" or load_config(path).dataset["id"] == args.dataset:
             print(path.stem)
+
+
+def command_environments(args, config):
+    """Report how the environments of the seed records under a folder differ (read-only).
+
+    Prints, for every field of the complete environment record and for every field of the
+    compatibility identity that the assembly compares, each distinct value and how many records
+    carry it. Exits non-zero if the identity differs, i.e. if assembly would refuse the records.
+    Nothing is read but ``execution.json`` and nothing is written.
+    """
+    from polynomial_cl.study import provenance
+
+    root = args.seeds
+    folders = sorted(p for p in root.iterdir() if p.is_dir()) if root.is_dir() else []
+    environments = {}
+    for folder in folders:
+        path = folder / "execution.json"
+        if not path.is_file():
+            continue
+        try:
+            execution = parse_json(path.read_bytes())
+        except ValueError as error:
+            raise SystemExit(f"error: {folder.name}: {error}") from None
+        environments[folder.name] = (execution or {}).get("environment")
+    if not environments:
+        raise SystemExit(f"error: no seed records under {root}")
+
+    def tally(rows):
+        counts = {}
+        for value in rows:
+            key = json.dumps(value)
+            counts[key] = counts.get(key, 0) + 1
+        return {"distinct": len(counts), "values": counts}
+
+    identities = {
+        n: provenance.environment_identity(e) for n, e in environments.items()
+    }
+    complete = {
+        field: tally((e or {}).get(field) for e in environments.values())
+        for field in schema.ENVIRONMENT_KEYS
+    }
+    compared = {
+        field: tally(i.get(field) for i in identities.values())
+        for field in sorted({f for i in identities.values() for f in i})
+    }
+    differing = sorted(f for f, v in compared.items() if v["distinct"] > 1)
+    # the platform string is machine metadata only if nothing derived from it differs
+    platform_parts = {"platform", "system", "machine", "libc"}
+    descriptive = (
+        ["platform"]
+        if complete["platform"]["distinct"] > 1 and not platform_parts & set(differing)
+        else []
+    )
+    print(
+        json.dumps(
+            {
+                "records": len(environments),
+                "complete_record": complete,
+                "compatibility_identity": compared,
+                "identity_differs_in": differing,
+                "differs_only_as_machine_metadata": descriptive,
+                "compatible": not differing,
+            },
+            indent=2,
+        )
+    )
+    if differing:
+        raise SystemExit(
+            f"error: the environments differ in {differing}: assembly refuses these records"
+        )
 
 
 def command_inspect_cifar100(args, config):
@@ -229,6 +300,10 @@ def main(argv=None):
     )
     p = command("list-studies", command_list_studies, config=False)
     p.add_argument("--dataset", choices=["all", *sorted(SPECS)], default="all")
+    p = command("environments", command_environments, config=False)
+    p.add_argument(
+        "--seeds", type=Path, required=True, help="folder of downloaded seed records"
+    )
     p = command("inspect-cifar100", command_inspect_cifar100, config=False)
     p.add_argument(
         "--archive",
