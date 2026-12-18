@@ -5,7 +5,8 @@
 
 Entry point: ``run_comparison`` (see ``experiment.py`` for the protocol). The data it consumes comes
 from ``polynomial_cl.data`` (``make_synthetic_2d``, ``load_projected_mnist``); the experience
-sequence (``TASK_ORDER``) and the validation hold-out are defined here.
+sequence (``TASK_ORDER``, the default; any other protocol is a ``task_order`` derived by
+``experiences``) and the validation hold-out are defined here.
 """
 
 from .degree_rates import (
@@ -23,6 +24,16 @@ from .degree_study import (
     run_epoch_robustness,
     run_per_degree_study,
     run_sampling_comparison,
+)
+from .er_mlp import run_er_mlp
+from .experiences import (
+    LEGACY_SIZES,
+    check_balanced_batch_size,
+    check_degrees,
+    check_task_order,
+    derive_task_order,
+    legacy_degrees,
+    seen_counts,
 )
 from .experiment import (
     CONDITIONS,
@@ -43,12 +54,12 @@ from .experiment import (
     summarize_runs,
     summary_rows,
 )
-from .strategies import STRATEGIES, update_restrictions
+from .strategies import METHODS, update_restrictions
 
 __all__ = [
     "CONDITIONS",
     "N_DEGREE_GROUPS",
-    "STRATEGIES",
+    "METHODS",
     "TASK_ORDER",
     "apply_degree_control",
     "as_degree_control",
@@ -67,6 +78,14 @@ __all__ = [
     "run_comparison",
     "run_condition",
     "run_epoch_robustness",
+    "run_er_mlp",
+    "LEGACY_SIZES",
+    "check_balanced_batch_size",
+    "check_degrees",
+    "check_task_order",
+    "derive_task_order",
+    "legacy_degrees",
+    "seen_counts",
     "run_joint_comparison",
     "run_joint_reference",
     "run_per_degree_study",

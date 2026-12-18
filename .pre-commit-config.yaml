@@ -44,6 +44,12 @@ repos:
   # have it (existing headers are left untouched). This runs BEFORE ruff
   # so a freshly inserted header is present when ruff checks/formats the
   # file, rather than needing a second commit.
+  # Workflows are code that produces research evidence: a malformed one must fail CI, not a run.
+  - repo: https://github.com/rhysd/actionlint
+    rev: 914e7df21a07ef503a81201c76d2b11c789d3fca # v1.7.12
+    hooks:
+      - id: actionlint-docker
+
   - repo: https://github.com/Lucas-C/pre-commit-hooks
     rev: v1.5.5
     hooks:
