@@ -86,12 +86,16 @@ def test_user_input_is_never_interpolated_into_a_shell_command(name):
 
 
 @pytest.mark.parametrize("name", NEW)
-def test_every_action_is_pinned_and_from_the_known_set(name):
-    used = re.findall(r"uses:\s*(\S+)", TEXTS[name])
-    assert used
-    for action in used:
-        ref = action.partition("@")[2]
-        assert re.fullmatch(r"v\d+(\.\d+){0,2}|[0-9a-f]{40}", ref), action
+def test_every_action_is_pinned_to_a_commit_and_from_the_known_set(name):
+    lines = [ln for ln in TEXTS[name].splitlines() if re.search(r"\buses:", ln)]
+    assert lines
+    used = []
+    for line in lines:
+        match = re.fullmatch(
+            r"\s*(?:-\s+)?uses:\s+(\S+)@([0-9a-f]{40})\s+#\s+v\d+\.\d+\.\d+", line
+        )
+        assert match, line  # a tag can move; a commit cannot
+        used.append(match.group(1))
     allowed = {
         "dispatch-studies": {"actions/checkout", "actions/setup-python"},
         "cifar100-inspect": {
@@ -100,7 +104,17 @@ def test_every_action_is_pinned_and_from_the_known_set(name):
             "actions/upload-artifact",
         },
     }[name]
-    assert {a.partition("@")[0] for a in used} == allowed
+    assert set(used) == allowed
+
+
+def test_the_ops_workflows_use_the_same_action_revisions_as_the_study_workflow():
+    def revisions(name):
+        return dict(re.findall(r"uses:\s*(\S+)@([0-9a-f]{40})", TEXTS[name]))
+
+    study = revisions("experiments")
+    for name in NEW:
+        for action, sha in revisions(name).items():
+            assert study[action] == sha, (name, action)
 
 
 @pytest.mark.parametrize("name", NEW)

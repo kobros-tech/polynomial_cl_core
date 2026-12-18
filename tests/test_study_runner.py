@@ -762,7 +762,14 @@ def test_cli_plan_lists_the_cells_and_writes_the_github_outputs(
     cells = json.loads(result.stdout)
     assert cells == ["ordinary-lr0.1-c1_1_1_1", "relaxed-b0-lr0.1-c1_1_1_1"]
     lines = out.read_text().splitlines()
-    assert lines == [f"cells={json.dumps(cells)}", "count=2"]
+    assert lines[:3] == [f"cells={json.dumps(cells)}", "count=2", "seeds=6"]
+    jobs = [json.loads(line.split("=", 1)[1]) for line in lines[3:]]
+    assert [len(chunk) for chunk in jobs] == [
+        6,
+        0,
+        0,
+    ]  # 2 cells x (1 + 2) seeds, one chunk
+    assert jobs[0][0] == {"cell": cells[0], "role": "selection", "seed": 0}
 
 
 def test_cli_plan_of_the_shipped_studies():

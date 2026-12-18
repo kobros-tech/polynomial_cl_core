@@ -3,15 +3,20 @@ name: experiments
 # Manual only. This workflow runs a study from configs/ and produces its result bundles; it never
 # runs on push or pull request. A person dispatches it from the Actions tab and picks the study.
 #
-#   plan     verifies the dataset checksums once (so a bad pin fails before any cell starts) and
-#            lists the study's cells
-#   run      one job per cell: checks the checkout and the stable pin, runs the cell over all its
-#            seeds, validates the bundle, and uploads it as its own artifact
-#   collect  downloads every bundle and checks them against the study and against each other:
-#            every planned cell exactly once, same revisions, same protocol, same data
+#   plan     verifies the dataset checksums once (so a bad pin fails before any job starts) and
+#            lists the cells and the seed jobs. The seed jobs are split into up to three chunks
+#            of at most 256, because that is what one matrix may generate.
+#   run-N    one job per seed (cell, role, seed): checks the checkout and the stable pin, runs
+#            that seed and uploads its seed record as its own artifact. A failed seed does not
+#            touch the others, and "re-run failed jobs" repeats only the failed seeds.
+#   collect  downloads every seed record, assembles one schema-2.0 bundle per cell (naming any
+#            seed that is missing), checks the collection against the study and against itself,
+#            and uploads the complete collection and its index.
 #
-# The result bundles (schema 2.0, polynomial_cl.artifacts) are the only output. Nothing is
-# committed, tuned or summarised here; selection and aggregation belong to the consumer.
+# Every bundle keeps the identity of each of its seed jobs under logs/seeds/. The result bundles
+# (polynomial_cl.artifacts) and the seed records are the only output. Nothing is committed,
+# tuned or summarised here; selection and aggregation belong to the consumer. GitHub keeps
+# artifacts for at most 90 days: download the collection before then (see README).
 
 on:
   workflow_dispatch:
@@ -41,84 +46,186 @@ jobs:
     outputs:
       cells: ${{ steps.plan.outputs.cells }}
       count: ${{ steps.plan.outputs.count }}
+      seeds: ${{ steps.plan.outputs.seeds }}
+      chunk0: ${{ steps.plan.outputs.chunk0 }}
+      chunk1: ${{ steps.plan.outputs.chunk1 }}
+      chunk2: ${{ steps.plan.outputs.chunk2 }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065  # v5.6.0
         with:
           python-version: "3.12"
           cache: pip
+      - name: Cache the verified dataset for the seed jobs
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
+        with:
+          path: data
+          key: data-${{ hashFiles(format('configs/{0}.json', inputs.study)) }}
       - name: Install the package and the pinned stable revision
         run: python -m pip install -e .
       - name: Check the dataset files against the study's checksums
         run: python experiments/study.py verify-data --config "$STUDY"
-      - name: List the cells
+      - name: List the cells and the seed jobs
         id: plan
         run: python experiments/study.py plan --config "$STUDY" --github-output
 
-  run:
+  run-0:
     needs: plan
+    if: ${{ needs.plan.outputs.chunk0 != '[]' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 300
+    timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
-        cell: ${{ fromJSON(needs.plan.outputs.cells) }}
+        include: ${{ fromJSON(needs.plan.outputs.chunk0) }}
     env:
       CELL: ${{ matrix.cell }}
+      ROLE: ${{ matrix.role }}
+      SEED: ${{ matrix.seed }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065  # v5.6.0
         with:
           python-version: "3.12"
           cache: pip
+      - name: Restore the dataset the plan job verified
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
+        with:
+          path: data
+          key: data-${{ hashFiles(format('configs/{0}.json', inputs.study)) }}
       - name: Install the package and the pinned stable revision
         run: python -m pip install -e .
       - name: Check the checked-out revision and the stable pin
         run: |
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           python -c "from polynomial_cl.study.provenance import stable_sha; print('stable', stable_sha())"
-      - name: Run the cell and write its validated bundle
-        run: python experiments/study.py run-cell --config "$STUDY" --cell "$CELL" --output bundles
-      - name: Name the artifact after the bundle and the cell
-        id: name
-        run: |
-          bundle="$(ls bundles)"
-          test "$(ls bundles | wc -l)" = 1
-          echo "bundle=bundles/$bundle" >> "$GITHUB_OUTPUT"
-          echo "artifact=$bundle-$CELL" >> "$GITHUB_OUTPUT"
-      - name: Upload the bundle
-        uses: actions/upload-artifact@v4
+      - name: Run this seed of this cell and write its seed record
+        run: python experiments/study.py run-seed --config "$STUDY" --cell "$CELL" --role "$ROLE" --seed "$SEED" --output seed
+      - name: Upload the seed record under its own name
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
         with:
-          name: ${{ steps.name.outputs.artifact }}
-          path: ${{ steps.name.outputs.bundle }}
+          name: seed-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.cell }}-${{ matrix.role }}-${{ matrix.seed }}
+          path: seed
+          if-no-files-found: error
+          retention-days: 90
+
+  run-1:
+    needs: plan
+    if: ${{ needs.plan.outputs.chunk1 != '[]' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.chunk1) }}
+    env:
+      CELL: ${{ matrix.cell }}
+      ROLE: ${{ matrix.role }}
+      SEED: ${{ matrix.seed }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065  # v5.6.0
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Restore the dataset the plan job verified
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
+        with:
+          path: data
+          key: data-${{ hashFiles(format('configs/{0}.json', inputs.study)) }}
+      - name: Install the package and the pinned stable revision
+        run: python -m pip install -e .
+      - name: Check the checked-out revision and the stable pin
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          python -c "from polynomial_cl.study.provenance import stable_sha; print('stable', stable_sha())"
+      - name: Run this seed of this cell and write its seed record
+        run: python experiments/study.py run-seed --config "$STUDY" --cell "$CELL" --role "$ROLE" --seed "$SEED" --output seed
+      - name: Upload the seed record under its own name
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
+        with:
+          name: seed-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.cell }}-${{ matrix.role }}-${{ matrix.seed }}
+          path: seed
+          if-no-files-found: error
+          retention-days: 90
+
+  run-2:
+    needs: plan
+    if: ${{ needs.plan.outputs.chunk2 != '[]' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.chunk2) }}
+    env:
+      CELL: ${{ matrix.cell }}
+      ROLE: ${{ matrix.role }}
+      SEED: ${{ matrix.seed }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065  # v5.6.0
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Restore the dataset the plan job verified
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
+        with:
+          path: data
+          key: data-${{ hashFiles(format('configs/{0}.json', inputs.study)) }}
+      - name: Install the package and the pinned stable revision
+        run: python -m pip install -e .
+      - name: Check the checked-out revision and the stable pin
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          python -c "from polynomial_cl.study.provenance import stable_sha; print('stable', stable_sha())"
+      - name: Run this seed of this cell and write its seed record
+        run: python experiments/study.py run-seed --config "$STUDY" --cell "$CELL" --role "$ROLE" --seed "$SEED" --output seed
+      - name: Upload the seed record under its own name
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
+        with:
+          name: seed-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.cell }}-${{ matrix.role }}-${{ matrix.seed }}
+          path: seed
           if-no-files-found: error
           retention-days: 90
 
   collect:
-    needs: [plan, run]
-    if: ${{ !cancelled() }}
+    needs: [plan, run-0, run-1, run-2]
+    if: ${{ !cancelled() && needs.plan.result == 'success' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065  # v5.6.0
         with:
           python-version: "3.12"
           cache: pip
       - name: Install the package and the pinned stable revision
         run: python -m pip install -e .
-      - name: Download every bundle
-        uses: actions/download-artifact@v4
+      - name: Download every seed record of this run
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4.3.0
         with:
-          pattern: core-results-*
-          path: collected
+          pattern: seed-${{ github.run_id }}-*
+          path: seeds
+      - name: Assemble the bundle of every cell (a cell with a missing seed is reported by seed)
+        run: python experiments/study.py assemble --config "$STUDY" --seeds seeds --output bundles
       - name: Check the collection against the study
         run: >
           python experiments/study.py check-collection
-          --config "$STUDY" --root collected --core-sha "$GITHUB_SHA"
+          --config "$STUDY" --root bundles --core-sha "$GITHUB_SHA"
           --index-output index.json
+      - name: Name the collection after the revision and the run
+        id: name
+        run: echo "collection=core-results-${GITHUB_SHA::12}-${GITHUB_RUN_ID}" >> "$GITHUB_OUTPUT"
+      - name: Upload the complete collection
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
+        with:
+          name: ${{ steps.name.outputs.collection }}
+          path: bundles
+          if-no-files-found: error
+          retention-days: 90
       - name: Upload the index of the collection
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
         with:
           name: study-index-${{ github.run_id }}
           path: index.json

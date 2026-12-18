@@ -1,12 +1,14 @@
 # Copyright (c) 2026 Mohamed Alkobrosli
 # SPDX-License-Identifier: MIT
-"""Run a study cell by cell and check the result bundles (the CLI behind ``experiments.yml``).
+"""Run a study seed by seed and check the result bundles (the CLI behind ``experiments.yml``).
 
-    plan              the cell ids of a study (one workflow job per cell)
+    plan              the cell ids and the seed jobs of a study (one workflow job per seed)
     verify-data       download the dataset and check its files against the study's checksums
+    run-seed          run one seed of one cell and write its seed record
+    assemble          assemble the bundles of the cells whose seed records are all present
+    run-cell          run one cell over all its seeds in one process and write its bundle
     list-studies      the shipped studies of a dataset (what dispatch-studies.yml starts)
     inspect-cifar100  print the checksums and channel statistics a CIFAR-100 study file needs
-    run-cell          run one cell over all its seeds and write a validated bundle
     check             validate one bundle
     check-collection  check a folder of downloaded bundles against their study
 
@@ -25,12 +27,19 @@ from polynomial_cl.data.registry import SPECS, get_spec
 from polynomial_cl.study import (
     ConfigError,
     DatasetError,
+    IncompleteCell,
     ProvenanceError,
+    SeedRecordError,
+    assemble_cell,
     check_collection,
+    chunk_jobs,
     collection_index,
     load_config,
     load_study_data,
     run_cell,
+    run_seed,
+    seed_jobs,
+    write_seed_record,
 )
 
 
@@ -52,9 +61,13 @@ def command_plan(args, config):
     cells = config.cell_ids
     print(json.dumps(cells))
     if args.github_output:
+        jobs = seed_jobs(config)
         with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as handle:
             handle.write(f"cells={json.dumps(cells)}\n")
             handle.write(f"count={len(cells)}\n")
+            handle.write(f"seeds={len(jobs)}\n")
+            for index, chunk in enumerate(chunk_jobs(jobs)):
+                handle.write(f"chunk{index}={json.dumps(chunk)}\n")
 
 
 def _data_dir(args, config):
@@ -89,6 +102,55 @@ def command_verify_data(args, config):
         config, _data_dir(args, config), download=not args.no_download
     )
     print(f"dataset files match the study: {sorted(data.sha256)}")
+
+
+def command_run_seed(args, config):
+    data = load_study_data(
+        config,
+        _data_dir(args, config),
+        download=not args.no_download,
+        roles=(args.role,),
+    )
+    record = run_seed(
+        config,
+        config.cell(args.cell),
+        data,
+        args.role,
+        args.seed,
+        allow_local=args.allow_local,
+    )
+    write_seed_record(record, args.output)
+    print(f"wrote the seed record of {args.cell} {args.role} seed {args.seed}")
+
+
+def command_assemble(args, config):
+    incomplete, failed, written = [], [], []
+    for cell_id in config.cell_ids:
+        try:
+            written.append(
+                assemble_cell(
+                    config,
+                    cell_id,
+                    args.seeds,
+                    args.output,
+                    allow_local=args.allow_local,
+                    name_with_cell=True,
+                )
+            )
+        except IncompleteCell as error:
+            incomplete.append(error)
+        except SeedRecordError as error:
+            failed.append(f"cell {cell_id}: {error}")
+    for error in incomplete:
+        print(str(error), file=sys.stderr)
+    for message in failed:
+        print(message, file=sys.stderr)
+    print(f"assembled {len(written)} of {len(config.cell_ids)} cells")
+    if incomplete or failed:
+        raise SystemExit(
+            f"{len(incomplete)} cell(s) incomplete, {len(failed)} inconsistent: "
+            "re-run the failed jobs and assemble again"
+        )
 
 
 def command_run_cell(args, config):
@@ -141,6 +203,21 @@ def main(argv=None):
     p.add_argument("--github-output", action="store_true")
     p = command("verify-data", command_verify_data)
     _add_data(p)
+    p = command("run-seed", command_run_seed)
+    _add_data(p)
+    p.add_argument("--cell", required=True)
+    p.add_argument("--role", required=True, choices=["selection", "test"])
+    p.add_argument("--seed", required=True, type=int)
+    p.add_argument(
+        "--output", type=Path, required=True, help="the seed record directory"
+    )
+    p.add_argument("--allow-local", action="store_true")
+    p = command("assemble", command_assemble)
+    p.add_argument(
+        "--seeds", type=Path, required=True, help="folder of downloaded seed records"
+    )
+    p.add_argument("--output", type=Path, required=True)
+    p.add_argument("--allow-local", action="store_true")
     p = command("run-cell", command_run_cell)
     _add_data(p)
     p.add_argument("--cell", required=True)
@@ -171,7 +248,7 @@ def main(argv=None):
     try:
         config = load_config(args.config) if hasattr(args, "config") else None
         args.handler(args, config)
-    except (ConfigError, DatasetError, ProvenanceError) as error:
+    except (ConfigError, DatasetError, ProvenanceError, SeedRecordError) as error:
         raise SystemExit(f"error: {error}") from None
 
 

@@ -792,6 +792,33 @@ def test_data_prepared_for_another_protocol_is_refused(cifar, tmp_path):
         )
 
 
+def test_a_seed_whose_run_did_not_follow_the_resolved_protocol_is_never_recorded(
+    mnist_sums, mnist_dir, monkeypatch, tmp_path
+):
+    """The cross-check is part of every seed job, not only a function that could go unused."""
+    config = small_config(mnist_sums)
+    data = load_study_data(config, mnist_dir, download=False)
+    real = runner.run_condition
+
+    def tampered(*args, **kwargs):
+        record = real(*args, **kwargs)
+        record["active_degree_by_task"] = [
+            1,
+            1,
+            1,
+            1,
+            1,
+        ]  # not the resolved [1, 2, 3, 3, 3]
+        return record
+
+    monkeypatch.setattr(runner, "run_condition", tampered)
+    with pytest.raises(runner.ProtocolMismatch, match="degrees"):
+        run_cell(
+            config, config.cell_ids[0], tmp_path, data, environ=ENV, log=lambda _: None
+        )
+    assert not any(tmp_path.iterdir())  # no seed record, no bundle
+
+
 def valid_record(resolved):
     seen = np.cumsum(resolved.experience_sizes)
     pools = [

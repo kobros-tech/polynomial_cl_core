@@ -19,7 +19,7 @@ from pathlib import Path
 from ..artifacts import parse_json, schema, validate_bundle
 from .config import StudyConfig
 from .protocol import PROTOCOL_FILE, read_protocol_file, resolve_protocol, sha256_of
-from .runner import file_sha256, stable_tolerance
+from .runner import EXECUTION_FORMAT, SEEDS_DIR, file_sha256, stable_tolerance
 
 SAME_ACROSS_BUNDLES = (
     "core_sha",
@@ -58,6 +58,68 @@ def expected_content(config):
         "training": dict(config.training),
         "replay": dict(config.replay),
     }
+
+
+def check_seed_executions(folder, manifest, cell, config):
+    """Problems of ``logs/seeds/``: one execution record and log per run, all consistent.
+
+    Every seed job keeps its own identity inside the bundle. Each record must name this
+    study, cell, role and seed, the bundle's revisions, run, environment, dataset and protocol,
+    and must come from the bundle's workflow run (any attempt up to the bundle's own).
+    """
+    seeds_dir = Path(folder) / schema.LOGS_DIR / SEEDS_DIR
+    wanted = {}
+    for entry in manifest["runs"]:
+        key = schema.run_key(entry["role"], entry["seed"])
+        wanted[f"{key}.execution.json"] = entry
+        wanted[f"{key}.log"] = None
+    present = {p.name for p in seeds_dir.iterdir()} if seeds_dir.is_dir() else set()
+    problems = [
+        f"{SEEDS_DIR}/{name} is missing" for name in sorted(set(wanted) - present)
+    ]
+    problems += [
+        f"{SEEDS_DIR}/{name} is not expected" for name in sorted(present - set(wanted))
+    ]
+    for name, entry in wanted.items():
+        if entry is None or name not in present:
+            continue
+        where = f"{SEEDS_DIR}/{name}"
+        try:
+            execution = parse_json((seeds_dir / name).read_bytes())
+        except ValueError as error:
+            problems.append(f"{where}: {error}")
+            continue
+        expected = {
+            "format": EXECUTION_FORMAT,
+            "study": config.name,
+            "cell": cell.id,
+            "role": entry["role"],
+            "seed": entry["seed"],
+            "status": "success",
+            "core_sha": manifest["core_sha"],
+            "stable_sha": manifest["stable_sha"],
+            "environment": manifest["environment"],
+            "dataset_sha256": manifest["dataset"]["sha256"],
+            "protocol_fingerprint": manifest["protocol"]["fingerprint"],
+        }
+        if not isinstance(execution, dict):
+            problems.append(f"{where}: must be an object")
+            continue
+        for key, value in expected.items():
+            if execution.get(key) != value:
+                problems.append(f"{where}: {key} differs from the bundle")
+        workflow = execution.get("workflow")
+        if (
+            not isinstance(workflow, dict)
+            or workflow.get("run_id") != manifest["workflow"]["run_id"]
+        ):
+            problems.append(f"{where}: belongs to another workflow run")
+        elif not (
+            isinstance(workflow.get("run_attempt"), int)
+            and 1 <= workflow["run_attempt"] <= manifest["workflow"]["run_attempt"]
+        ):
+            problems.append(f"{where}: run_attempt is not within the bundle's attempts")
+    return problems
 
 
 def _differences(found, expected, prefix=""):
@@ -159,6 +221,10 @@ def check_collection(config: StudyConfig, root, *, expected_core_sha=None):
                 f"is cell {cell.id!r}"
             )
         seen.setdefault(cell.id, []).append(folder.name)
+        problems += [
+            f"{folder.name}: {p}"
+            for p in check_seed_executions(folder, manifest, cell, config)
+        ]
         for key, value in wanted.items():
             if manifest[key] != value:
                 problems.append(f"{folder.name}: {key} differs from the study")

@@ -375,19 +375,32 @@ Run the scripts as `python experiments/<name>.py` from the repository root. Reus
 
 Results for the paper are produced by the manual `experiments` workflow, never by hand and never on push. A **study** (`configs/*.json`, validated by `polynomial_cl.study`) fixes every choice in advance: the protocol, the dataset and its SHA-256 checksums, the selection and test seeds (disjoint), training and replay settings, the methods (`ordinary`, `relaxed` with its `beta`), and the candidates every method is run with: a learning-rate grid, or one rate vector per method, times a list of degree controls. Every method gets the same candidates and the same seeds (equal budget). Learning-rate vectors and controls are validated by `stable_cl.diagonal_rates`, the rules of the shared mathematical package.
 
-| study | what it runs | cells | runs per cell |
+| study | what it runs | cells | seeds per cell |
 | --- | --- | --- | --- |
 | `primary-comparison` | `ordinary` and `relaxed` (beta 0) on a 14-value rate grid (1e-4 to 300, a superset of the earlier 0.01 to 30 grid), no degree control | 28 | 10 |
 | `degree-control` | each method at its fixed baseline rates, with the all-ones control, every single-degree control (factors 0, 0.05, 0.1, 0.25, 0.5, 0.75) and the four example vectors | 58 | 10 |
 
 A **cell** is one candidate of one method. It is run on every selection seed (on a validation split cut from the training data) and every test seed (on the test set) and written as one **result bundle** (schema 2.0, `polynomial_cl.artifacts`): `manifest.json` (revisions, workflow run, dataset checksums, protocol fingerprint, seeds, method, replay, training, environment and the per-run accuracy matrices, spectral bounds and runtimes), `runs/<role>-<seed>.json`, `logs/` and `SHA256SUMS`. The cell runner validates the bundle before it is kept and deletes it if it is invalid. Nothing is selected or summarised in core: choosing a candidate on the selection runs and reporting its test runs is the consumer's job (`polynomial_cl_bench`), which recomputes every metric from the accuracy matrices. Arrival accuracy is the diagonal of the matrix and forgetting is derived from it; neither is stored separately.
 
-Dispatch the workflow from the Actions tab and pick a study. The `plan` job downloads MNIST and checks it against the study's checksums once, so a wrong pin stops the run before any cell starts; the `run` job runs one cell per job and uploads one artifact per cell (`core-results-<core_sha12>-<run_id>-<cell>`); the `collect` job downloads all of them and checks that every planned cell is present exactly once, that each bundle is valid and equals what the study configures, and that all bundles share the same core revision, stable revision, protocol, data and workflow run. It also uploads a small index (`study-index-<run_id>`). "Re-run failed jobs" is supported (cells from different attempts of one run are accepted); re-running all jobs would try to upload artifacts whose names already exist, so dispatch a new run instead.
+Dispatch the workflow from the Actions tab and pick a study. One job executes one **seed** (one cell, one role, one seed), so a failed seed leaves every other seed's result intact and "re-run failed jobs" repeats only the failed seeds:
+
+1. `plan` downloads the dataset and checks it against the study's checksums once (so a wrong pin stops the run before any job starts), caches it for the seed jobs, and lists the cells and the seed jobs. GitHub generates at most 256 jobs from one matrix and the studies need more (28 or 58 cells times 10 seeds), so the job list is split into up to three chunks, each the matrix of one of the jobs `run-0`, `run-1` and `run-2`.
+2. A seed job checks that it runs at the dispatched revision with the pinned stable revision, runs its seed and uploads its **seed record** under its own name, `seed-<run_id>-<attempt>-<cell>-<role>-<seed>`: `run.json` (the run entry exactly as it will be in the bundle), `run.log` and `execution.json` (revisions, workflow run and attempt, environment, verified dataset checksums, protocol fingerprint).
+3. `collect` downloads every seed record of the run and assembles one schema-2.0 bundle per cell. A cell with a missing seed is not assembled, and the missing seeds are named (`cell <id>: missing test seed 2`); the other cells are. If a seed has records from several attempts, the latest wins. It then checks the collection against the study (every planned cell exactly once; each bundle valid and equal to what the study configures; one core revision, stable revision, protocol, dataset and workflow run; every seed's execution record consistent with its bundle) and uploads the complete collection as one artifact, `core-results-<core_sha12>-<run_id>` (one folder per cell, `core-results-<core_sha12>-<run_id>-<cell>`), and a small index, `study-index-<run_id>`.
+
+Each bundle keeps the identity of every one of its seed jobs under `logs/seeds/`, so a result can be traced to the execution that produced it, including the attempt it came from.
+
+**Preservation.** GitHub keeps artifacts for at most 90 days on a public repository, and the workflow asks for exactly that. A result that has to outlive the run must be downloaded from the run and stored with the study (the `core-results-…` collection, the `study-index-…`, and for a full record the `seed-…` artifacts); the run's own metadata is what proves where it came from, and it is only available while the run exists. Publishing verified collections to a durable place (for example release assets) is a separate step that needs the consumer's agreement and is not part of this workflow.
 
 ```bash
 python experiments/study.py plan --config configs/primary-comparison.json          # the cell ids
 python experiments/study.py verify-data --config configs/primary-comparison.json   # downloads MNIST, checks checksums
-# one cell on your own machine (the bundle is labelled local: run id 0, which no real-run check accepts):
+# one seed on your own machine, then its cell (labelled local: run id 0, which no real-run check accepts):
+python experiments/study.py run-seed --config configs/primary-comparison.json \
+  --cell relaxed-b0-lr0.1-c1_1_1_1 --role selection --seed 0 --output seeds/s0 --allow-local
+python experiments/study.py assemble --config configs/primary-comparison.json \
+  --seeds seeds --output bundles --allow-local     # needs every seed of the cell; names the missing ones
+# or the whole cell in one process:
 OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 \
   python experiments/study.py run-cell --config configs/primary-comparison.json \
   --cell relaxed-b0-lr0.1-c1_1_1_1 --output bundles --allow-local
@@ -404,7 +417,7 @@ Nothing runs automatically. Three workflows are started by hand from the Actions
 
 | Workflow | What it does |
 | --- | --- |
-| `experiments.yml` | One study, one run: every cell is its own job, the collection is checked against the study. Unchanged; each study keeps being its own run, so each result collection records this workflow's path and its own run id. |
+| `experiments.yml` | One study, one run: every seed is its own job (a failed seed repeats alone), the cells are assembled into schema-2.0 bundles and the collection is checked against the study. Each study keeps being its own run, so each result collection records this workflow's path and its own run id. |
 | `dispatch-studies.yml` | One click: starts one `experiments.yml` run per shipped study of the chosen dataset (`all`, `split-mnist` or `split-cifar100`). It runs no experiment itself, may only start workflows (it cannot write contents), and refuses to start if the branch moved since it was dispatched, so that all runs of one click use the same commit. |
 | `cifar100-inspect.yml` | Round 0 for CIFAR-100: downloads the official archive on the runner, refuses it unless its MD5 is the official one, and uploads its SHA-256, the channel statistics, the real-archive smoke-test log and a spot-check image. |
 
@@ -413,7 +426,7 @@ GitHub only dispatches a workflow that exists on the default branch (the documen
 The order, with what to send back after each step:
 
 1. **Round 0, once.** Dispatch `cifar100-inspect`. Send the artifact `cifar100-archive-report-<run id>`. With it the CIFAR-100 study files can be completed (the archive's SHA-256 and the channel statistics are measured values that no one should type from memory).
-2. **Round 1.** Dispatch `dispatch-studies` with `all`. Per dataset this starts `primary-comparison` (28 cells) and, for MNIST, `degree-control` (58 cells); the CIFAR-100 `primary-comparison` appears in `configs/` once step 1 is done. Every cell is one job, every run ends with a collection check. Send, for each run, its run URL and the artifacts `core-results-<sha12>-<run id>-…` (one per cell) and `study-index-<run id>`.
+2. **Round 1.** Dispatch `dispatch-studies` with `all`. Per dataset this starts `primary-comparison` (28 cells, 280 seed jobs) and, for MNIST, `degree-control` (58 cells, 580 seed jobs); the CIFAR-100 `primary-comparison` appears in `configs/` once step 1 is done. Every seed is one job and every run ends with a collection check. Send, for each run, its run URL and the artifacts `core-results-<sha12>-<run id>` (the complete collection, one folder per cell), `study-index-<run id>` and, for a full record, the `seed-<run id>-…` artifacts. If a seed fails, use "Re-run failed jobs": only the failed seeds run again and the collection is assembled again.
 3. **Round 2.** The CIFAR-100 `degree-control` study fixes the per-degree learning rates of each method, and those are selected from the CIFAR-100 `primary-comparison` results, so it cannot be started in round 1. Once the selected rates are known they go into `configs/templates/degree-control-cifar100.template.json` (together with the same two measured values), and `dispatch-studies` starts it.
 
 What is not covered: ER-MLP produces no result bundle yet, because schema 2.0 has no method group for it (its `method` keys, `base_rates` and `degree_control` describe the polynomial methods only); a bundle for it needs a schema decision. The older sampling-policy, epochs and joint-training scripts in `experiments/` are the pre-migration pipeline and are not part of the studies.
