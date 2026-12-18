@@ -1,16 +1,17 @@
 # Copyright (c) 2026 Mohamed Alkobrosli
 # SPDX-License-Identifier: MIT
-"""``dispatch-studies.yml`` and ``cifar100-inspect.yml``: manual, least-privilege, consistent.
+"""``dispatch-studies.yml`` and ``cifar100-inspect.yml``: automatic, least-privilege, consistent.
 
-The workflows are read, never run: nothing here dispatches them or contacts GitHub. The dispatch
-script is run against a stand-in ``gh`` that only records what it is asked to do.
+Neither has a manual trigger. ``dispatch-studies.yml`` discovers the shipped studies and calls the
+reusable ``experiments.yml`` once per study; ``cifar100-inspect.yml`` runs only when something it
+measures changes. The workflows are read, never run: nothing here contacts GitHub. The one shell
+step that discovers the studies is executed locally against a throwaway directory.
 """
 
 import copy
 import json
 import os
 import re
-import stat
 import subprocess
 import sys
 from pathlib import Path
@@ -24,13 +25,17 @@ from polynomial_cl.study import ConfigError, load_config, parse_config
 ROOT = Path(__file__).parents[1]
 WORKFLOWS = ROOT / ".github" / "workflows"
 CONFIGS = sorted((ROOT / "configs").glob("*.json"))
-SCRIPT = ROOT / "experiments" / "dispatch_studies.sh"
 
 yaml = pytest.importorskip("yaml")
-TEXTS = {
-    name: (WORKFLOWS / f"{name}.yml").read_text(encoding="utf-8")
-    for name in ("dispatch-studies", "cifar100-inspect", "experiments")
-}
+ALL = (
+    "tests",
+    "lint",
+    "notebooks",
+    "experiments",
+    "dispatch-studies",
+    "cifar100-inspect",
+)
+TEXTS = {name: (WORKFLOWS / f"{name}.yml").read_text(encoding="utf-8") for name in ALL}
 FLOWS = {name: yaml.safe_load(text) for name, text in TEXTS.items()}
 NEW = ("dispatch-studies", "cifar100-inspect")
 
@@ -41,26 +46,60 @@ def triggers(name):
 
 
 def steps(name, job):
-    return FLOWS[name]["jobs"][job]["steps"]
+    return FLOWS[name]["jobs"][job].get("steps", [])
 
 
-# ------------------------------------------------------------------ manual and read-only
+def path_matches(pattern, path):
+    """GitHub's path filter: ``*`` stays inside a folder, ``**`` crosses folders."""
+    regex = re.escape(pattern).replace(r"\*\*", "\0").replace(r"\*", "[^/]*")
+    return re.fullmatch(regex.replace("\0", ".*"), path) is not None
 
 
-@pytest.mark.parametrize("name", NEW)
-def test_the_only_trigger_is_a_manual_dispatch(name):
-    assert list(triggers(name)) == ["workflow_dispatch"]
+def triggered_by(name, event, path):
+    return any(path_matches(p, path) for p in triggers(name)[event]["paths"])
+
+
+# ------------------------------------------------------------------ automatic, never manual
+
+AUTOMATIC = {
+    "tests": {"push", "pull_request"},
+    "lint": {"push", "pull_request"},
+    "notebooks": {"push", "pull_request"},
+    "experiments": {"workflow_call"},
+    "dispatch-studies": {"push"},
+    "cifar100-inspect": {"push", "pull_request"},
+}
+
+
+@pytest.mark.parametrize("name", ALL)
+def test_no_workflow_has_a_manual_trigger_and_each_has_exactly_its_own(name):
+    assert set(triggers(name)) == AUTOMATIC[name]
     for forbidden in (
-        "push:",
-        "pull_request",
+        "workflow_dispatch",
+        "gh workflow run",
+        "gh run ",
         "schedule:",
-        "workflow_run",
-        "workflow_call",
         "repository_dispatch",
+        "workflow_run",
         "issues:",
         "release:",
     ):
-        assert forbidden not in TEXTS[name], forbidden
+        assert forbidden not in TEXTS[name], (name, forbidden)
+    assert "github.event.inputs" not in TEXTS[name]
+    if name != "experiments":  # only the reusable workflow declares inputs
+        assert not re.search(r"\binputs\.", TEXTS[name]), name
+
+
+@pytest.mark.parametrize("name", ["tests", "lint", "notebooks", *NEW[1:]])
+def test_a_push_to_a_pull_request_branch_does_not_run_the_workflow_twice(name):
+    # push is limited to main; the same commit on a branch is covered by its pull_request run
+    assert triggers(name)["push"]["branches"] == ["main"]
+    assert "pull_request" in triggers(name)
+
+
+def test_the_study_dispatcher_never_runs_on_a_pull_request():
+    assert "pull_request" not in triggers("dispatch-studies")  # ~860 seed jobs per run
+    assert triggers("dispatch-studies")["push"]["branches"] == ["main"]
 
 
 @pytest.mark.parametrize("name", NEW)
@@ -72,7 +111,9 @@ def test_nothing_is_committed_pushed_or_published(name):
         "gh pr",
         "gh api",
         "secrets.",
+        "GH_TOKEN",
         "contents: write",
+        "actions: write",
         "pull-requests: write",
     ):
         assert forbidden not in TEXTS[name], forbidden
@@ -91,6 +132,8 @@ def test_every_action_is_pinned_to_a_commit_and_from_the_known_set(name):
     assert lines
     used = []
     for line in lines:
+        if re.fullmatch(r"\s*uses:\s+\./\.github/workflows/[a-z-]+\.yml", line):
+            continue  # a local reusable workflow runs at the caller's own commit
         match = re.fullmatch(
             r"\s*(?:-\s+)?uses:\s+(\S+)@([0-9a-f]{40})\s+#\s+v\d+\.\d+\.\d+", line
         )
@@ -118,8 +161,13 @@ def test_the_ops_workflows_use_the_same_action_revisions_as_the_study_workflow()
 
 
 @pytest.mark.parametrize("name", NEW)
-def test_every_job_has_a_timeout_and_python_312(name):
+def test_every_job_that_runs_steps_has_a_timeout_and_python_312(name):
     for job_name, job in FLOWS[name]["jobs"].items():
+        if (
+            "uses" in job
+        ):  # a job that calls a workflow has no steps and no timeout of its own
+            assert "steps" not in job and "runs-on" not in job, job_name
+            continue
         assert isinstance(job["timeout-minutes"], int), job_name
         setups = [
             s
@@ -132,66 +180,182 @@ def test_every_job_has_a_timeout_and_python_312(name):
 def test_permissions_are_the_least_that_each_workflow_needs():
     assert FLOWS["cifar100-inspect"]["permissions"] == {"contents": "read"}
     assert "permissions" not in FLOWS["cifar100-inspect"]["jobs"]["inspect"]
-    dispatch = FLOWS["dispatch-studies"]
-    assert dispatch["permissions"] == {"contents": "read"}
-    # only the one job that starts other workflows may, and it still cannot write contents
-    assert dispatch["jobs"]["dispatch"]["permissions"] == {
-        "actions": "write",
-        "contents": "read",
-    }
-    assert list(dispatch["jobs"]) == ["dispatch"]
-    # the study workflow itself is untouched: still read-only, still no token
-    assert FLOWS["experiments"]["permissions"] == {"contents": "read"}
+    # nothing starts another run by API any more, so no job needs more than reading contents
+    for name in ALL:
+        assert FLOWS[name]["permissions"] == {"contents": "read"}, name
+        for job in FLOWS[name]["jobs"].values():
+            assert job.get("permissions", {"contents": "read"}) == {
+                "contents": "read"
+            }, name
     assert "GITHUB_TOKEN" not in TEXTS["experiments"]
 
 
 # ------------------------------------------------------------------ dispatch-studies
 
 
-def test_the_dataset_choices_are_every_registered_dataset_and_all():
-    inputs = triggers("dispatch-studies")["workflow_dispatch"]["inputs"]
-    assert inputs["dataset"]["type"] == "choice"
-    options = inputs["dataset"]["options"]
-    assert options[0] == "all"  # the default choice
-    assert sorted(options[1:]) == sorted(SPECS) and len(set(options)) == len(options)
-    assert list(inputs) == ["dataset"]
-    for (
-        path
-    ) in CONFIGS:  # every shipped study belongs to a dataset the dispatcher offers
-        assert load_config(path).dataset["id"] in inputs["dataset"]["options"]
-
-
-def test_the_dispatcher_starts_only_the_study_workflow_through_the_script():
-    steps_ = steps("dispatch-studies", "dispatch")
-    text = "\n".join(s.get("run", "") for s in steps_)
-    assert "gh " not in text  # the one place that calls gh is the script
-    script = SCRIPT.read_text()
-    assert re.findall(r"\bgh\s+\w+(?:\s+\w+)?", script) == ["gh workflow run"]
-    assert "gh workflow run experiments.yml" in script
-    assert '-f "study=$study"' in script
-    study_input = triggers("experiments")["workflow_dispatch"]["inputs"]["study"]
-    assert study_input["type"] == "choice"  # the input the script fills in exists
-    env = FLOWS["dispatch-studies"]["jobs"]["dispatch"]["env"]
-    assert env["DATASET"] == "${{ inputs.dataset }}"
-    assert env["GH_TOKEN"] == "${{ github.token }}"
-
-
-def test_the_dispatcher_refuses_a_branch_that_moved_before_it_starts_anything():
-    steps_ = steps("dispatch-studies", "dispatch")
-    runs = [s.get("run", "") for s in steps_]
-    guard = next(i for i, r in enumerate(runs) if "git ls-remote" in r)
-    start = next(i for i, r in enumerate(runs) if "dispatch_studies.sh" in r)
-    assert guard < start
-    assert (
-        'test "$(git ls-remote origin "$GITHUB_REF" | cut -f1)" = "$GITHUB_SHA"'
-        in runs[guard]
+def test_the_dispatcher_is_discover_then_one_call_of_the_study_workflow_per_study():
+    flow = FLOWS["dispatch-studies"]
+    assert list(flow["jobs"]) == ["discover", "study"]
+    study = flow["jobs"]["study"]
+    assert study["uses"] == "./.github/workflows/experiments.yml"
+    assert (WORKFLOWS / "experiments.yml").is_file()
+    assert study["needs"] == "discover"
+    assert study["strategy"]["fail-fast"] is False  # one failing study stops no other
+    assert study["strategy"]["matrix"] == {
+        "study": "${{ fromJSON(needs.discover.outputs.studies) }}"
+    }
+    callee = triggers("experiments")["workflow_call"]["inputs"]
+    assert study["with"] == {"study": "${{ matrix.study }}"}
+    assert set(study["with"]) == set(
+        callee
+    )  # passes every input, and only inputs it has
+    assert "secrets" not in study and "env" not in study  # env is not inherited anyway
+    assert flow["jobs"]["discover"]["outputs"]["studies"] == (
+        "${{ steps.studies.outputs.studies }}"
     )
 
 
-def test_the_workflows_exist_that_the_dispatcher_and_its_script_name():
-    assert (WORKFLOWS / "experiments.yml").is_file()
-    assert (ROOT / SCRIPT.relative_to(ROOT)).is_file()
-    assert SCRIPT.stat().st_mode & stat.S_IXUSR
+def test_the_matrix_of_studies_stays_far_below_githubs_limits():
+    # one matrix may generate 256 jobs; the same called file counts once toward the limit of
+    # unique reusable workflows; the nesting here is two levels (dispatcher, study workflow)
+    assert len(CONFIGS) < 256
+    assert (
+        len(re.findall(r"uses:\s*\./\.github/workflows/", "".join(TEXTS.values()))) == 1
+    )
+
+
+def test_the_dispatcher_and_the_study_workflow_do_not_share_a_concurrency_group():
+    # a group shared by caller and called workflow cancels the run that is already going
+    assert "concurrency" not in FLOWS["experiments"]
+    assert not re.search(r"^\s*concurrency:", TEXTS["experiments"], re.M)
+    concurrency = FLOWS["dispatch-studies"]["concurrency"]
+    assert concurrency["group"] == "dispatch-studies-${{ github.ref }}"
+    assert (
+        concurrency["cancel-in-progress"] is True
+    )  # a newer main supersedes the older run
+
+
+def test_the_dispatcher_starts_for_what_a_study_depends_on_and_nothing_else():
+    paths = triggers("dispatch-studies")["push"]["paths"]
+    for changed in (
+        "configs/primary-comparison.json",
+        "configs/degree-control.json",
+        "src/polynomial_cl/study/runner.py",
+        "src/polynomial_cl/continual/strategies.py",
+        "experiments/study.py",
+        "pyproject.toml",
+        ".github/workflows/experiments.yml",
+        ".github/workflows/dispatch-studies.yml",
+    ):
+        assert triggered_by("dispatch-studies", "push", changed), changed
+    for unrelated in (
+        "README.md",
+        "tests/test_cifar100.py",
+        "notebooks/01_joint_training.ipynb",
+        "configs/templates/degree-control-cifar100.template.json",  # not a shipped study
+        "experiments/degree_control.py",
+        ".github/workflows/tests.yml",
+        ".github/workflows/cifar100-inspect.yml",
+    ):
+        assert not triggered_by("dispatch-studies", "push", unrelated), unrelated
+    for pattern in paths:  # every pattern names something that exists
+        assert any(ROOT.glob(pattern)), pattern
+
+
+def test_the_notebooks_run_for_what_they_execute_and_not_for_documentation_or_studies():
+    for event in ("push", "pull_request"):
+        for changed in (
+            "src/polynomial_cl/features.py",
+            "notebooks/02_continual_learning.ipynb",
+            "experiments/degree_control.py",  # the notebooks call these scripts
+            "tests/test_notebooks.py",
+            "pyproject.toml",
+            ".github/workflows/notebooks.yml",
+        ):
+            assert triggered_by("notebooks", event, changed), (event, changed)
+        for unrelated in ("README.md", "configs/primary-comparison.json", "LICENSE"):
+            assert not triggered_by("notebooks", event, unrelated), (event, unrelated)
+    assert (
+        triggers("notebooks")["push"]["paths"]
+        == (triggers("notebooks")["pull_request"]["paths"])
+    )
+    assert FLOWS["notebooks"]["concurrency"]["cancel-in-progress"] is True
+
+
+def discover_script():
+    step = next(
+        s for s in steps("dispatch-studies", "discover") if s.get("id") == "studies"
+    )
+    return step["run"]
+
+
+def run_discover(tmp_path, study_py=None):
+    """Run the discovery step in ``tmp_path``; ``study_py`` stands in for the real command."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    python = bin_dir / "python"
+    python.write_text(f'#!/usr/bin/env bash\nexec "{sys.executable}" "$@"\n')
+    python.chmod(0o755)
+    folder = tmp_path / "experiments"
+    if study_py is None:
+        folder.symlink_to(ROOT / "experiments")  # the real command, the real configs
+    else:
+        folder.mkdir()
+        (folder / "study.py").write_text(study_py)
+    output = tmp_path / "github_output"
+    env = {
+        **os.environ,
+        "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
+        "GITHUB_OUTPUT": str(output),
+    }
+    result = subprocess.run(
+        ["bash", "-e", "-o", "pipefail", "-c", discover_script()],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    written = output.read_text() if output.exists() else ""
+    return result, dict(line.split("=", 1) for line in written.splitlines())
+
+
+def test_discovery_outputs_exactly_the_shipped_studies_of_list_studies(tmp_path):
+    expected = run_python(
+        ROOT / "experiments" / "study.py", "list-studies"
+    ).stdout.split()
+    assert expected == [p.stem for p in CONFIGS] and expected
+    result, out = run_discover(tmp_path)
+    assert result.returncode == 0, result.stderr
+    assert json.loads(out["studies"]) == expected
+    assert out["count"] == str(len(expected))
+    assert "--dataset all" in discover_script()  # every dataset, not one chosen by hand
+
+
+def fake_study(body):
+    return f"import sys\nif sys.argv[1:2] == ['list-studies']:\n{body}\n"
+
+
+@pytest.mark.parametrize(
+    ("body", "message"),
+    [
+        ("    pass", "no shipped study"),
+        ("    print('ok-study'); print('../etc')", "would refuse"),
+        ("    print('a b'.replace(' ', '/'))", "would refuse"),
+        ("    print('dup'); print('dup')", "duplicate"),
+        ("    sys.exit(3)", ""),  # the command itself fails
+    ],
+)
+def test_discovery_fails_closed_and_starts_no_study(tmp_path, body, message):
+    result, out = run_discover(tmp_path, fake_study(body))
+    assert result.returncode != 0
+    assert message in result.stderr
+    assert "studies" not in out  # nothing for the matrix to run
+
+
+def test_a_failed_discovery_means_no_study_job_can_start():
+    study = FLOWS["dispatch-studies"]["jobs"]["study"]
+    assert study["needs"] == "discover"
+    assert "if" not in study  # default: skipped unless discover succeeded
 
 
 # ------------------------------------------------------------------ list-studies
@@ -222,92 +386,62 @@ def test_list_studies_filters_by_the_datasets_in_the_study_files():
     assert result.returncode != 0 and "invalid choice" in result.stderr
 
 
-# ------------------------------------------------------------------ the dispatch script
-
-
-def fake_gh(tmp_path, fail_on=None):
-    """A ``gh`` that records its arguments and fails for one study if asked to."""
-    log = tmp_path / "gh.log"
-    gh = tmp_path / "bin" / "gh"
-    gh.parent.mkdir()
-    gh.write_text(
-        "#!/usr/bin/env bash\n"
-        f'echo "$*" >> "{log}"\n'
-        + (f'case "$*" in *"study={fail_on}"*) exit 1;; esac\n' if fail_on else "")
-        + "exit 0\n"
+def test_the_inspection_runs_only_for_cifar100_loader_configuration_or_inspection_changes():
+    for event in ("push", "pull_request"):
+        for changed in (
+            "configs/templates/degree-control-cifar100.template.json",
+            "configs/templates/primary-comparison-cifar100.template.json",
+            "configs/primary-comparison-cifar100.json",  # a CIFAR-100 study once shipped
+            "src/polynomial_cl/data/cifar100.py",
+            "src/polynomial_cl/data/mnist.py",  # the loader imports the shared projection
+            "src/polynomial_cl/data/registry.py",
+            "experiments/study.py",  # the inspect-cifar100 command
+            "tests/test_cifar100_real_archive.py",
+            "pyproject.toml",
+            ".github/workflows/cifar100-inspect.yml",
+        ):
+            assert triggered_by("cifar100-inspect", event, changed), (event, changed)
+        for unrelated in (
+            "README.md",
+            "configs/primary-comparison.json",
+            "configs/degree-control.json",
+            "src/polynomial_cl/continual/strategies.py",
+            "src/polynomial_cl/study/runner.py",
+            "src/polynomial_cl/data/synthetic.py",
+            "tests/test_cifar100.py",
+            "notebooks/01_joint_training.ipynb",
+            ".github/workflows/tests.yml",
+        ):
+            assert not triggered_by("cifar100-inspect", event, unrelated), (
+                event,
+                unrelated,
+            )
+    assert (
+        triggers("cifar100-inspect")["push"]["paths"]
+        == (triggers("cifar100-inspect")["pull_request"]["paths"])
     )
-    gh.chmod(0o755)
-    return gh.parent, log
 
 
-def use_this_python(bin_dir):
-    """Make ``python`` in ``bin_dir`` the interpreter that runs the tests (with its packages)."""
-    python = bin_dir / "python"
-    python.write_text(f'#!/usr/bin/env bash\nexec "{sys.executable}" "$@"\n')
-    python.chmod(0o755)
+def test_every_literal_trigger_path_of_the_inspection_exists_and_its_patterns_are_used():
+    for pattern in triggers("cifar100-inspect")["push"]["paths"]:
+        if "*" not in pattern:
+            assert (ROOT / pattern).is_file(), pattern
+    # the template pattern matches both shipped templates; the study pattern may match none yet
+    templates = [
+        p.name for p in (ROOT / "configs" / "templates").glob("*cifar100*.json")
+    ]
+    assert len(templates) == 2
+    source = (ROOT / "src" / "polynomial_cl" / "data" / "cifar100.py").read_text()
+    assert "from .mnist import make_projection" in source  # why mnist.py is a trigger
 
 
-def dispatch(tmp_path, dataset, *, fail_on=None, ref="c8"):
-    bin_dir, log = fake_gh(tmp_path, fail_on)
-    env = {**os.environ, "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}"}
-    env["GITHUB_REF_NAME"] = ref
-    env["PYTHON"] = sys.executable
-    # the script calls ``python``; make that the interpreter that runs the tests
-    use_this_python(bin_dir)
-    result = subprocess.run(
-        ["bash", str(SCRIPT), dataset], env=env, capture_output=True, text=True
+def test_the_inspection_has_a_concurrency_group_that_only_cancels_pull_requests():
+    concurrency = FLOWS["cifar100-inspect"]["concurrency"]
+    assert "pull_request.number" in concurrency["group"]
+    assert (
+        concurrency["cancel-in-progress"]
+        == "${{ github.event_name == 'pull_request' }}"
     )
-    calls = log.read_text().splitlines() if log.exists() else []
-    return result, calls
-
-
-def test_the_script_dispatches_exactly_one_run_per_study_of_the_dataset(tmp_path):
-    for dataset in ("all", *sorted(SPECS)):
-        sub = tmp_path / dataset
-        sub.mkdir()
-        studies = listed("--dataset", dataset)
-        if not studies:
-            continue
-        result, calls = dispatch(sub, dataset)
-        assert result.returncode == 0, result.stderr
-        assert calls == [
-            f"workflow run experiments.yml --ref c8 -f study={s}" for s in studies
-        ]
-
-
-def test_every_study_is_attempted_and_a_failure_is_reported(tmp_path):
-    studies = listed()
-    assert len(studies) >= 2
-    result, calls = dispatch(tmp_path, "all", fail_on=studies[0])
-    assert result.returncode == 1
-    assert len(calls) == len(studies)  # the others were still started
-    assert f"could not start study '{studies[0]}'" in result.stderr
-
-
-def test_the_script_needs_a_ref_and_refuses_an_unknown_or_empty_dataset(tmp_path):
-    bin_dir, _ = fake_gh(tmp_path)
-    use_this_python(bin_dir)
-    base = {**os.environ, "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}"}
-    without_ref = {k: v for k, v in base.items() if k != "GITHUB_REF_NAME"}
-    result = subprocess.run(
-        ["bash", str(SCRIPT), "all"], env=without_ref, capture_output=True, text=True
-    )
-    assert result.returncode != 0 and "GITHUB_REF_NAME" in result.stderr
-    result = subprocess.run(
-        ["bash", str(SCRIPT), "imagenet"],
-        env={**base, "GITHUB_REF_NAME": "c8"},
-        capture_output=True,
-        text=True,
-    )
-    assert result.returncode != 0
-    assert not (tmp_path / "gh.log").exists()  # nothing was dispatched
-    result = subprocess.run(
-        ["bash", str(SCRIPT)],
-        env={**base, "GITHUB_REF_NAME": "c8"},
-        capture_output=True,
-        text=True,
-    )
-    assert result.returncode != 0 and "usage" in result.stderr
 
 
 # ------------------------------------------------------------------ cifar100-inspect
@@ -339,7 +473,9 @@ def test_a_failing_smoke_test_still_fails_the_job_but_the_evidence_is_uploaded()
         "cifar100-smoke.log",
         "data/cifar100/cifar100-spotcheck.png",
     ]
-    assert upload["with"]["name"] == "cifar100-archive-report-${{ github.run_id }}"
+    assert upload["with"]["name"] == (
+        "cifar100-archive-report-${{ github.run_id }}-${{ github.run_attempt }}"
+    )  # a re-run attempt never collides with an earlier upload
     assert not upload["with"]["name"].startswith(
         "core-results-"
     )  # never mistaken for a bundle

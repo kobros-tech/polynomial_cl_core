@@ -1,12 +1,30 @@
 name: notebooks
 
 # Executes both notebooks top to bottom in a clean kernel (several minutes). It is a separate
-# workflow so the fast `tests` job stays fast; it runs on the same triggers as `tests` and `lint`.
-# Split MNIST cells run when the data can be downloaded. It can also be dispatched by hand.
+# workflow so the fast `tests` job stays fast. It runs on pull requests and on pushes to main that
+# change something the notebooks depend on (the package, the notebooks, the experiment scripts
+# they call, the tests that execute them, the dependency pins or this workflow); a change to
+# documentation or study files alone does not run it. Split MNIST cells run when the data can be
+# downloaded. There is no manual trigger.
 on:
   push:
+    branches:
+      - main
+    paths:
+      - "src/**"
+      - "notebooks/**"
+      - "experiments/**"
+      - "tests/**"
+      - "pyproject.toml"
+      - ".github/workflows/notebooks.yml"
   pull_request:
-  workflow_dispatch:
+    paths:
+      - "src/**"
+      - "notebooks/**"
+      - "experiments/**"
+      - "tests/**"
+      - "pyproject.toml"
+      - ".github/workflows/notebooks.yml"
 
 permissions:
   contents: read

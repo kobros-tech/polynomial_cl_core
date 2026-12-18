@@ -392,6 +392,23 @@ def test_assembly_does_not_depend_on_the_order_the_records_arrive_in(
     assert tree(first) == tree(second)  # byte for byte
 
 
+def test_assembly_accepts_the_directory_names_the_reusable_workflow_uploads(
+    config, data, tmp_path
+):
+    """``experiments.yml`` names a seed artifact ``seed-<study>-<run>-<attempt>-<cell>-...``."""
+    records = {(r, s): run_one(config, data, r, s) for r, s in SEEDS}
+    plain, named = tmp_path / "plain", tmp_path / "named"
+    for role, seed in SEEDS:
+        write_seed_record(records[(role, seed)], plain / seed_dir(role, seed))
+        write_seed_record(
+            records[(role, seed)],
+            named / f"seed-{config.name}-4242-1-{CELL}-{role}-{seed}",
+        )
+    assert tree(assemble(config, plain, tmp_path / "o1")) == tree(
+        assemble(config, named, tmp_path / "o2")
+    )  # the directory name is only a label; the record's own identity decides
+
+
 def test_a_bundle_keeps_the_identity_and_the_log_of_every_seed_job(
     config, data, tmp_path
 ):
