@@ -1,19 +1,54 @@
 name: cifar100-inspect
 
-# Manual only, read-only. Measures what a CIFAR-100 study file needs and cannot be known without
+# Automatic and read-only. Measures what a CIFAR-100 study file needs and cannot be known without
 # the real archive: it downloads the official archive on the runner, refuses it unless its MD5 is
 # the official one, and reports its SHA-256 and the channel statistics of the training images. It
 # then runs the opt-in real-archive smoke test of the loader and keeps one image per class of
 # eight classes for a person to look at (a program cannot check the channel order).
 #
+# It runs only when something it measures or exercises changes: a CIFAR-100 study file or
+# template, the CIFAR-100 loader and what it imports (the shared projection in mnist.py) and the
+# dataset registry, the inspection command in experiments/study.py, the real-archive smoke test,
+# the dependency pins, or this workflow. It does not run for unrelated changes, and it has no
+# manual trigger. It downloads the 160 MB archive, which is why it is filtered.
+#
 # Nothing is committed and no study is run. Download the artifact and put the two measured
 # values into the CIFAR-100 study files (configs/templates/).
 
 on:
-  workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths:
+      - "configs/templates/*cifar100*.json"
+      - "configs/*cifar100*.json"
+      - "src/polynomial_cl/data/cifar100.py"
+      - "src/polynomial_cl/data/mnist.py"
+      - "src/polynomial_cl/data/registry.py"
+      - "src/polynomial_cl/data/__init__.py"
+      - "experiments/study.py"
+      - "tests/test_cifar100_real_archive.py"
+      - "pyproject.toml"
+      - ".github/workflows/cifar100-inspect.yml"
+  pull_request:
+    paths:
+      - "configs/templates/*cifar100*.json"
+      - "configs/*cifar100*.json"
+      - "src/polynomial_cl/data/cifar100.py"
+      - "src/polynomial_cl/data/mnist.py"
+      - "src/polynomial_cl/data/registry.py"
+      - "src/polynomial_cl/data/__init__.py"
+      - "experiments/study.py"
+      - "tests/test_cifar100_real_archive.py"
+      - "pyproject.toml"
+      - ".github/workflows/cifar100-inspect.yml"
 
 permissions:
   contents: read
+
+concurrency:
+  group: cifar100-inspect-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   inspect:
@@ -42,7 +77,7 @@ jobs:
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
         with:
-          name: cifar100-archive-report-${{ github.run_id }}
+          name: cifar100-archive-report-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
             cifar100-report.json
             cifar100-smoke.log

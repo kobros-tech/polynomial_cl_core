@@ -7,7 +7,7 @@
     run-seed          run one seed of one cell and write its seed record
     assemble          assemble the bundles of the cells whose seed records are all present
     run-cell          run one cell over all its seeds in one process and write its bundle
-    list-studies      the shipped studies of a dataset (what dispatch-studies.yml starts)
+    list-studies      the shipped studies of a dataset (what dispatch-studies.yml runs)
     inspect-cifar100  print the checksums and channel statistics a CIFAR-100 study file needs
     check             validate one bundle
     check-collection  check a folder of downloaded bundles against their study

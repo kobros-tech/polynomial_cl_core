@@ -1,7 +1,8 @@
 name: experiments
 
-# Manual only. This workflow runs a study from configs/ and produces its result bundles; it never
-# runs on push or pull request. A person dispatches it from the Actions tab and picks the study.
+# Reusable workflow: runs ONE study from configs/ and produces its result bundles. It has no
+# trigger of its own and cannot be started by hand; dispatch-studies.yml calls it (workflow_call)
+# once per shipped study, so every study stays its own set of jobs with its own collection.
 #
 #   plan     verifies the dataset checksums once (so a bad pin fails before any job starts) and
 #            lists the cells and the seed jobs. The seed jobs are split into up to three chunks
@@ -9,9 +10,15 @@ name: experiments
 #   run-N    one job per seed (cell, role, seed): checks the checkout and the stable pin, runs
 #            that seed and uploads its seed record as its own artifact. A failed seed does not
 #            touch the others, and "re-run failed jobs" repeats only the failed seeds.
-#   collect  downloads every seed record, assembles one schema-2.0 bundle per cell (naming any
-#            seed that is missing), checks the collection against the study and against itself,
-#            and uploads the complete collection and its index.
+#   collect  downloads every seed record of this study, assembles one schema-2.0 bundle per cell
+#            (naming any seed that is missing), checks the collection against the study and
+#            against itself, and uploads the complete collection and its index.
+#
+# A called workflow sees the CALLER's github context, so every study called by one dispatcher run
+# shares github.run_id (and GITHUB_RUN_ID). Artifact names are unique within a run, and `collect`
+# downloads by name pattern, so every artifact name below carries the study as well as the run.
+# The bundles' own provenance (run id, attempt, url) is unchanged; their `workflow_path` is the
+# caller's (GITHUB_WORKFLOW_REF is the caller's), i.e. .github/workflows/dispatch-studies.yml.
 #
 # Every bundle keeps the identity of each of its seed jobs under logs/seeds/. The result bundles
 # (polynomial_cl.artifacts) and the seed records are the only output. Nothing is committed,
@@ -19,15 +26,12 @@ name: experiments
 # artifacts for at most 90 days: download the collection before then (see README).
 
 on:
-  workflow_dispatch:
+  workflow_call:
     inputs:
       study:
-        description: Study file in configs/ (without .json)
+        description: Name of a shipped study, i.e. its file in configs/ without .json
         required: true
-        type: choice
-        options:
-          - primary-comparison
-          - degree-control
+        type: string
 
 permissions:
   contents: read
@@ -37,6 +41,7 @@ env:
   OPENBLAS_NUM_THREADS: "1"
   OMP_NUM_THREADS: "1"
   MKL_NUM_THREADS: "1"
+  STUDY_NAME: ${{ inputs.study }}
   STUDY: configs/${{ inputs.study }}.json
 
 jobs:
@@ -52,6 +57,10 @@ jobs:
       chunk2: ${{ steps.plan.outputs.chunk2 }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+      - name: Check the study name and that the study file exists
+        run: |
+          [[ "$STUDY_NAME" =~ ^[A-Za-z0-9][A-Za-z0-9_-]*$ ]] || { echo "error: invalid study name '$STUDY_NAME'" >&2; exit 1; }
+          test -f "$STUDY" || { echo "error: no study file $STUDY" >&2; exit 1; }
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065  # v5.6.0
         with:
           python-version: "3.12"
@@ -104,7 +113,7 @@ jobs:
       - name: Upload the seed record under its own name
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
         with:
-          name: seed-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.cell }}-${{ matrix.role }}-${{ matrix.seed }}
+          name: seed-${{ inputs.study }}-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.cell }}-${{ matrix.role }}-${{ matrix.seed }}
           path: seed
           if-no-files-found: error
           retention-days: 90
@@ -144,7 +153,7 @@ jobs:
       - name: Upload the seed record under its own name
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
         with:
-          name: seed-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.cell }}-${{ matrix.role }}-${{ matrix.seed }}
+          name: seed-${{ inputs.study }}-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.cell }}-${{ matrix.role }}-${{ matrix.seed }}
           path: seed
           if-no-files-found: error
           retention-days: 90
@@ -184,7 +193,7 @@ jobs:
       - name: Upload the seed record under its own name
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
         with:
-          name: seed-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.cell }}-${{ matrix.role }}-${{ matrix.seed }}
+          name: seed-${{ inputs.study }}-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.cell }}-${{ matrix.role }}-${{ matrix.seed }}
           path: seed
           if-no-files-found: error
           retention-days: 90
@@ -205,7 +214,7 @@ jobs:
       - name: Download every seed record of this run
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4.3.0
         with:
-          pattern: seed-${{ github.run_id }}-*
+          pattern: seed-${{ inputs.study }}-${{ github.run_id }}-*
           path: seeds
       - name: Assemble the bundle of every cell (a cell with a missing seed is reported by seed)
         run: python experiments/study.py assemble --config "$STUDY" --seeds seeds --output bundles
@@ -216,7 +225,7 @@ jobs:
           --index-output index.json
       - name: Name the collection after the revision and the run
         id: name
-        run: echo "collection=core-results-${GITHUB_SHA::12}-${GITHUB_RUN_ID}" >> "$GITHUB_OUTPUT"
+        run: echo "collection=core-results-${GITHUB_SHA::12}-${GITHUB_RUN_ID}-${STUDY_NAME}" >> "$GITHUB_OUTPUT"
       - name: Upload the complete collection
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
         with:
@@ -227,7 +236,7 @@ jobs:
       - name: Upload the index of the collection
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
         with:
-          name: study-index-${{ github.run_id }}
+          name: study-index-${{ github.run_id }}-${{ inputs.study }}
           path: index.json
           if-no-files-found: error
           retention-days: 90

@@ -1,12 +1,16 @@
 # Copyright (c) 2026 Mohamed Alkobrosli
 # SPDX-License-Identifier: MIT
-"""``experiments.yml`` is manual, read-only and consistent with the code it calls.
+"""``experiments.yml`` is a reusable, read-only workflow consistent with the code it calls.
 
-The workflow is read, never run: nothing here dispatches it or contacts GitHub.
+It has no trigger of its own (``workflow_call`` only; ``dispatch-studies.yml`` calls it once per
+shipped study). The workflow is read, never run: nothing here dispatches it or contacts GitHub;
+its one added shell step is executed locally against a throwaway directory.
 """
 
+import fnmatch
 import json
 import re
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -34,12 +38,13 @@ def commands(job):
     return "\n".join(s.get("run", "") for s in steps(job))
 
 
-# ------------------------------------------------------------------ manual and read-only
+# ------------------------------------------------------------------ reusable and read-only
 
 
-def test_the_only_trigger_is_a_manual_dispatch():
-    assert list(TRIGGERS) == ["workflow_dispatch"]
+def test_the_only_trigger_is_a_workflow_call():
+    assert list(TRIGGERS) == ["workflow_call"]
     for forbidden in (
+        "workflow_dispatch",
         "push:",
         "pull_request",
         "schedule:",
@@ -51,11 +56,72 @@ def test_the_only_trigger_is_a_manual_dispatch():
         assert forbidden not in TEXT, forbidden
 
 
-def test_the_study_choices_are_exactly_the_shipped_studies():
-    options = TRIGGERS["workflow_dispatch"]["inputs"]["study"]["options"]
-    assert sorted(options) == [p.stem for p in CONFIGS]
-    assert options[0] == "primary-comparison"  # the default choice
-    assert TRIGGERS["workflow_dispatch"]["inputs"]["study"]["type"] == "choice"
+def test_the_one_input_is_a_required_study_name_and_nothing_else_is_read():
+    inputs = TRIGGERS["workflow_call"]["inputs"]
+    assert list(inputs) == ["study"]
+    assert inputs["study"]["required"] is True
+    assert inputs["study"]["type"] == "string"
+    assert "options" not in inputs["study"]  # workflow_call has no choice type
+    # every inputs.<name> the file reads is an input it declares (no stale inputs.dataset)
+    assert set(re.findall(r"\binputs\.(\w+)", TEXT)) == {"study"}
+    assert "github.event.inputs" not in TEXT
+
+
+def test_the_study_path_is_never_built_from_an_empty_name():
+    assert WORKFLOW["env"]["STUDY"] == "configs/${{ inputs.study }}.json"
+    assert WORKFLOW["env"]["STUDY_NAME"] == "${{ inputs.study }}"
+    first = next(
+        s for s in steps("plan") if "STUDY_NAME" in s.get("run", "")
+    )  # the guard
+    names = [s.get("name", s.get("uses", "")) for s in steps("plan")]
+    assert names.index(first["name"]) < names.index(
+        "Cache the verified dataset for the seed jobs"
+    )  # before the cache key hashes configs/<study>.json
+    assert steps("plan")[0]["uses"].startswith(
+        "actions/checkout@"
+    )  # the guard tests a file
+
+
+def run_guard(study, cwd=ROOT):
+    guard = next(s for s in steps("plan") if "STUDY_NAME" in s.get("run", ""))["run"]
+    env = {
+        "PATH": "/usr/bin:/bin",
+        "STUDY_NAME": study,
+        "STUDY": f"configs/{study}.json",
+    }
+    return subprocess.run(
+        ["bash", "-e", "-c", guard], cwd=cwd, env=env, capture_output=True, text=True
+    )
+
+
+@pytest.mark.parametrize("path", CONFIGS, ids=lambda p: p.stem)
+def test_the_guard_accepts_every_shipped_study(path):
+    assert run_guard(path.stem).returncode == 0
+
+
+@pytest.mark.parametrize(
+    "bad",
+    ["", "../pyproject", "a/b", "-x", "_x", "x y", "x;y", "x.json", "x$(id)", "nope"],
+)
+def test_the_guard_refuses_an_empty_unsafe_or_unknown_study(bad):
+    result = run_guard(bad)
+    assert result.returncode != 0
+    assert "error:" in result.stderr
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "../configs/primary-comparison",  # resolves to a real shipped study file
+        "templates/degree-control-cifar100.template",  # a real file, but not a shipped study
+    ],
+)
+def test_the_guard_refuses_an_unsafe_name_even_when_it_resolves_to_a_real_file(bad):
+    # the file check alone would let these through: the name format is what refuses them
+    assert (ROOT / "configs" / f"{bad}.json").is_file()
+    result = run_guard(bad)
+    assert result.returncode != 0
+    assert "invalid study name" in result.stderr
 
 
 def test_permissions_are_read_only_and_there_are_no_secrets():
@@ -210,8 +276,9 @@ def test_each_seed_uploads_its_own_record_and_fails_if_it_is_empty():
         assert options["if-no-files-found"] == "error"
         assert options["path"] == "seed"
         # the attempt is in the name: a re-run never collides with an earlier record
+        # the study is in the name: every study called by one dispatcher run shares the run id
         assert options["name"] == (
-            "seed-${{ github.run_id }}-${{ github.run_attempt }}-"
+            "seed-${{ inputs.study }}-${{ github.run_id }}-${{ github.run_attempt }}-"
             "${{ matrix.cell }}-${{ matrix.role }}-${{ matrix.seed }}"
         )
 
@@ -235,7 +302,10 @@ def test_the_collection_assembles_checks_and_uploads_one_complete_collection():
     download = next(
         s for s in steps("collect") if s.get("uses", "").startswith("actions/download")
     )
-    assert download["with"]["pattern"] == "seed-${{ github.run_id }}-*"
+    # only this study's seed records: the run id alone is shared by every study of the run
+    assert (
+        download["with"]["pattern"] == "seed-${{ inputs.study }}-${{ github.run_id }}-*"
+    )
     assert "merge-multiple" not in download["with"]  # one folder per seed record
     text = commands("collect")
     assert text.index("study.py assemble") < text.index("study.py check-collection")
@@ -248,8 +318,12 @@ def test_the_collection_assembles_checks_and_uploads_one_complete_collection():
     collection = uploads["Upload the complete collection"]["with"]
     assert collection["name"] == "${{ steps.name.outputs.collection }}"
     assert collection["path"] == "bundles"
-    assert "collection=core-results-${GITHUB_SHA::12}-${GITHUB_RUN_ID}" in text
+    assert (
+        "collection=core-results-${GITHUB_SHA::12}-${GITHUB_RUN_ID}-${STUDY_NAME}"
+        in text
+    )
     index = uploads["Upload the index of the collection"]["with"]
+    assert index["name"] == "study-index-${{ github.run_id }}-${{ inputs.study }}"
     assert not index["name"].startswith(
         "core-results-"
     )  # not mistaken for a collection
@@ -315,8 +389,11 @@ def test_every_seed_job_of_a_shipped_study_is_in_exactly_one_chunk_within_the_li
 @pytest.mark.parametrize("path", CONFIGS, ids=lambda p: p.stem)
 def test_artifact_names_are_legal_and_short_for_every_seed_and_cell(path):
     config = load_config(path)
+    study = path.stem
     for job in seed_jobs(config):
-        seed_name = f"seed-{10**11}-{9}-{job['cell']}-{job['role']}-{job['seed']}"
+        seed_name = (
+            f"seed-{study}-{10**11}-{9}-{job['cell']}-{job['role']}-{job['seed']}"
+        )
         assert re.fullmatch(r"[A-Za-z0-9._-]+", seed_name), seed_name
         assert len(seed_name) < 120
     for cell in config.cell_ids:
@@ -324,6 +401,54 @@ def test_artifact_names_are_legal_and_short_for_every_seed_and_cell(path):
         assert _artifact_cell(name) == cell
         assert re.fullmatch(r"[A-Za-z0-9._-]+", name), name
         assert len(name) < 100
+    for name in (
+        f"core-results-0123456789ab-{10**11}-{study}",
+        f"study-index-{10**11}-{study}",
+    ):
+        assert re.fullmatch(r"[A-Za-z0-9._-]+", name), name
+        assert len(name) < 100
+
+
+def names_of(study):
+    """Every artifact name one called workflow makes, for a run id shared with the others."""
+    run, attempt, sha12 = 4242, 1, "0123456789ab"
+    config = load_config(ROOT / "configs" / f"{study}.json")
+    seeds = [
+        f"seed-{study}-{run}-{attempt}-{j['cell']}-{j['role']}-{j['seed']}"
+        for j in seed_jobs(config)
+    ]
+    return seeds, [f"core-results-{sha12}-{run}-{study}", f"study-index-{run}-{study}"]
+
+
+def test_two_studies_called_by_one_run_never_share_an_artifact_name_or_a_download():
+    """The run id is the caller's, so it is the same for every study of a dispatcher run."""
+    download = next(
+        s for s in steps("collect") if s.get("uses", "").startswith("actions/download")
+    )["with"]["pattern"]
+    assert download == "seed-${{ inputs.study }}-${{ github.run_id }}-*"
+    studies = [p.stem for p in CONFIGS]
+    assert len(studies) >= 2
+    seen = {}
+    for study in studies:
+        seeds, finals = names_of(study)
+        pattern = download.replace("${{ inputs.study }}", study).replace(
+            "${{ github.run_id }}", "4242"
+        )
+        # the study's own collect job downloads exactly its own seed records ...
+        assert [n for n in seeds if fnmatch.fnmatchcase(n, pattern)] == seeds
+        for name in seeds + finals:
+            assert name not in seen, (
+                name,
+                study,
+                seen.get(name),
+            )  # ... and no name repeats
+            seen[name] = study
+    for study in studies:
+        pattern = download.replace("${{ inputs.study }}", study).replace(
+            "${{ github.run_id }}", "4242"
+        )
+        others = [n for s in studies if s != study for n in names_of(s)[0]]
+        assert not [n for n in others if fnmatch.fnmatchcase(n, pattern)]
 
 
 # ------------------------------------------------------------------ the workflow is linted in CI
