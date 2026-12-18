@@ -669,6 +669,8 @@ def collection(config, data, tmp_path):
     root.mkdir()
     for cell in (CELL, OTHER):
         seeds = write_records(config, data, tmp_path / f"s-{cell}", cell=cell)
+        # a known runner, so that no test depends on the platform of the machine running it
+        on_runners(seeds, [KERNEL_A] * len(SEEDS), cell=cell)
         assemble(config, seeds, root, cell=cell)
     return root
 
