@@ -487,3 +487,72 @@ def test_the_command_writes_the_summary_and_a_failure_exits_non_zero(grid, tmp_p
     )
     assert failed.returncode != 0 and "studies without bundles" in failed.stderr
     assert not (tmp_path / "s2").exists()
+
+
+# ------------------------------------------------------------------ from a run's artifacts
+
+
+def test_fetching_a_runs_artifacts_then_summarising_gives_the_same_summary(
+    grid, sums, tmp_path, monkeypatch
+):
+    """The CIFAR-100 handoff: the study file is a generated artifact, the oldest of 350."""
+    import sys
+    import zipfile
+
+    sys.path.insert(0, str(ROOT / "experiments"))
+    import fetch_run_artifacts as F
+
+    config, collection = grid
+    run = "4242"
+    study = json.dumps(raw_config(GRID, sums))
+    collection_zip = tmp_path / "collection.zip"
+    with zipfile.ZipFile(collection_zip, "w") as z:
+        for path in sorted(collection.rglob("*")):
+            if path.is_file():
+                z.write(path, path.relative_to(collection))
+    config_zip = tmp_path / "config.zip"
+    with zipfile.ZipFile(config_zip, "w") as z:
+        z.writestr("tiny-study.json", study)
+    filler = tmp_path / "filler.zip"
+    with zipfile.ZipFile(filler, "w") as z:
+        z.writestr("x", "x")
+    items = [  # newest first
+        (f"core-results-{SHA12}-{run}-tiny-study", collection_zip),
+        *[(f"seed-{i}", filler) for i in range(340)],
+        (f"study-config-{run}-primary", config_zip),  # oldest: the last page
+    ]
+    fixture = tmp_path / "fixture.json"
+    fixture.write_text(
+        json.dumps(
+            {
+                "artifacts": [
+                    {"id": 100 + i, "name": n, "expired": False, "zip": str(z)}
+                    for i, (n, z) in enumerate(items)
+                ]
+            }
+        )
+    )
+    monkeypatch.setenv("FAKE_GH_FIXTURE", str(fixture))
+    fake = [sys.executable, str(Path(__file__).parent / "fake_gh.py")]
+    F.fetch(
+        run,
+        "o/r",
+        ["tiny-study"],
+        tmp_path / "no-configs",
+        tmp_path / "collections",
+        tmp_path / "generated",
+        command=fake,
+        log=lambda _: None,
+    )
+    fetched = parse_config(
+        json.loads((tmp_path / "generated" / "tiny-study.json").read_text())
+    )
+    from_artifacts = S.build_summary(
+        [fetched], tmp_path / "collections", tmp_path / "s1", tmp_path / "e1"
+    )
+    direct = S.build_summary([config], collection, tmp_path / "s2", tmp_path / "e2")
+    assert from_artifacts == direct
+    assert (tmp_path / "s1" / "report.md").read_text() == (
+        tmp_path / "s2" / "report.md"
+    ).read_text()
+    assert len(list((tmp_path / "e1" / "collections" / "tiny-study").iterdir())) == 8

@@ -24,6 +24,8 @@ name: dispatch-studies
 # CIFAR-100 is not in configs/: its study files are generated from the verified archive and from
 # the primary results, so it has its own workflow, cifar100-study.yml.
 
+# A change to summarize.yml or to the artifact fetch script does not start it either (it cannot
+# change what an experiment computes); summarise a finished run by starting `summarize` by hand.
 on:
   workflow_dispatch:
   push:
@@ -35,7 +37,6 @@ on:
       - "experiments/study.py"
       - "pyproject.toml"
       - ".github/workflows/experiments.yml"
-      - ".github/workflows/summarize.yml"
       - ".github/workflows/dispatch-studies.yml"
 
 permissions:

@@ -9,6 +9,7 @@ The workflows are read, never run: nothing here contacts GitHub.
 import fnmatch
 import json
 import re
+import sys
 from pathlib import Path
 
 import pytest
@@ -17,6 +18,10 @@ from script_runner import run_python
 from polynomial_cl.study import seed_jobs
 
 ROOT = Path(__file__).parents[1]
+sys.path.insert(0, str(ROOT / "experiments"))
+import fetch_run_artifacts as F  # noqa: E402
+
+FETCH = "Fetch the collections and the generated study files of the run"
 WORKFLOWS = ROOT / ".github" / "workflows"
 yaml = pytest.importorskip("yaml")
 TEXT = {
@@ -108,16 +113,9 @@ def test_the_study_file_artifacts_a_stage_reads_are_the_ones_an_earlier_stage_wr
     assert report in config_up
     wanted = {d["name"] for d in downloads(CIFAR, "select") if "name" in d}
     assert wanted == {report, primary}
-    # the summary finds both generated files by one pattern
-    pattern = by_name(
-        SUMMARIZE,
-        "summarize",
-        "Download the generated study files of the run, if it had any",
-    )
-    assert fnmatch.fnmatchcase("study-config-4242-primary", "study-config-4242-*")
-    assert pattern["with"]["pattern"] == "study-config-${{ inputs.run_id }}-*"
+    # the summary finds them among the run's study-config-<run id>-* artifacts, by exact id
     for name in (primary, degree):
-        assert fnmatch.fnmatchcase(name.replace(run, "4242"), "study-config-4242-*")
+        assert re.fullmatch(r"study-config-4242-.+", name.replace(run, "4242"))
 
 
 def test_the_selection_job_summarises_only_the_primary_collection():
@@ -202,44 +200,50 @@ def test_the_summary_artifacts_are_the_two_named_ones_with_retention():
 
 def test_the_summary_is_uploaded_only_after_a_complete_check_and_failures_are_loud():
     seq = [s.get("name", "") for s in steps(SUMMARIZE, "summarize")]
-    assert seq.index(
-        "Summarise (refused unless every study is complete and valid)"
-    ) < seq.index("Upload the compact summary")
+    fetch = FETCH
+    check = "Summarise (refused unless every study is complete and valid)"
+    assert seq.index(fetch) < seq.index(check) < seq.index("Upload the compact summary")
     for step in steps(SUMMARIZE, "summarize"):
-        assert "if" not in step
-        if (
-            "continue-on-error" in step
-        ):  # the one optional step: a run of shipped studies
-            assert step["name"].startswith("Download the generated study files")
-    run = by_name(
-        SUMMARIZE,
-        "summarize",
-        "Summarise (refused unless every study is complete and valid)",
-    )["run"]
+        assert "if" not in step and "continue-on-error" not in step
+    run = by_name(SUMMARIZE, "summarize", check)["run"]
     assert "|| true" not in run and "exit 1" in run
 
 
-def test_the_summary_reads_the_collections_the_study_workflow_uploads():
-    pull = next(
-        d for d in downloads(SUMMARIZE, "summarize") if d["path"] == "collections"
+def test_the_summary_fetches_with_the_script_not_with_download_artifact():
+    # download-artifact never lists the last page of a run's artifacts when given a run id, so
+    # in a run with ~870 artifacts it cannot see the oldest ones (the generated study files)
+    assert all(
+        "download-artifact" not in s.get("uses", "")
+        for s in steps(SUMMARIZE, "summarize")
     )
-    assert pull["pattern"] == "core-results-*-${{ inputs.run_id }}-*"
-    assert pull["run-id"] == "${{ inputs.run_id }}"
-    assert pull["github-token"] == "${{ github.token }}"
-    pattern = pull["pattern"].replace("${{ inputs.run_id }}", "4242")
-    for path in sorted((ROOT / "configs").glob("*.json")):
-        name = f"core-results-0123456789ab-4242-{path.stem}"
-        assert fnmatch.fnmatchcase(name, pattern)
-    for study in STUDIES:
-        assert fnmatch.fnmatchcase(f"core-results-0123456789ab-4242-{study}", pattern)
-    # not the per-seed artifacts, the indexes, nor another run's collections
-    for name in (
-        "seed-primary-comparison-4242-1-ordinary-lr1-c1_1_1_1-test-3",
-        "study-index-4242-primary-comparison",
-        "core-results-0123456789ab-9999-primary-comparison",
-        "study-summary",
+    step = by_name(SUMMARIZE, "summarize", FETCH)
+    assert step["env"] == {
+        "GITHUB_TOKEN": "${{ github.token }}"
+    }  # read-only, this step only
+    assert "fetch_run_artifacts.py" in step["run"]
+    for flag in (
+        '--run "$RUN_ID"',
+        '--repo "$GITHUB_REPOSITORY"',
+        '--studies "$STUDIES"',
+        "--shipped configs",
+        "--collections collections",
+        "--generated generated",
     ):
-        assert not fnmatch.fnmatchcase(name, pattern), name
+        assert flag in step["run"], flag
+    assert all("env" not in s for s in steps(SUMMARIZE, "summarize") if s is not step)
+
+
+def test_the_script_finds_the_names_the_study_workflow_gives_its_collections():
+    # experiments.yml names a collection core-results-<12 hex of the commit>-<run id>-<study>
+    assert (
+        "core-results-${GITHUB_SHA::12}-${GITHUB_RUN_ID}-${STUDY_NAME}"
+        in TEXT["experiments"]
+    )
+    for study in ("primary-comparison", "degree-control", *STUDIES):
+        name = f"core-results-0123456789ab-4242-{study}"
+        pattern = rf"core-results-[0-9a-f]{{12}}-4242-{re.escape(study)}"
+        found = F.pick([{"name": name}, {"name": "seed-x-4242-1"}], pattern, "x")
+        assert [a["name"] for a in found] == [name]
 
 
 def test_the_inputs_are_validated_and_never_interpolated_into_the_shell():
@@ -293,6 +297,7 @@ def test_the_summarised_studies_of_the_default_are_the_shipped_ones():
 
 def test_every_command_and_option_the_workflows_use_exists():
     helptext = {}
+    script = (ROOT / "experiments" / "fetch_run_artifacts.py").read_text()
 
     def options(command):
         if command not in helptext:
@@ -301,6 +306,9 @@ def test_every_command_and_option_the_workflows_use_exists():
             ).stdout
         return helptext[command]
 
+    fetch_flags = set(re.findall(r"(?<![\w-])--[a-z-]+", script))
+    fetch_step = by_name(SUMMARIZE, "summarize", FETCH)["run"]
+    assert set(re.findall(r"(?<![\w-])--[a-z-]+", fetch_step)) <= fetch_flags
     for name in ("cifar100-study", "summarize"):
         text = TEXT[name].replace(">\n", " ")
         text = re.sub(r"\\\n\s*", " ", text)
@@ -329,3 +337,19 @@ def test_the_cifar_study_files_would_fit_the_matrix_limits_and_the_artifact_name
             assert re.fullmatch(r"[A-Za-z0-9._-]+", name) and len(name) < 140
         for cell in config.cell_ids:
             assert len(f"core-results-0123456789ab-{10**11}-{cell}") < 120
+
+
+@pytest.mark.parametrize("name", ["dispatch-studies", "cifar100-study"])
+def test_fixing_the_summary_stage_does_not_restart_the_experiments(name):
+    from test_dispatch_workflows import triggered_by
+
+    for changed in (
+        ".github/workflows/summarize.yml",
+        "experiments/fetch_run_artifacts.py",
+        "tests/test_fetch_run_artifacts.py",
+        "README.md",
+    ):
+        assert not triggered_by(name, "push", changed), changed
+    # and what does change an experiment still does
+    assert triggered_by(name, "push", ".github/workflows/experiments.yml")
+    assert triggered_by(name, "push", "experiments/study.py")

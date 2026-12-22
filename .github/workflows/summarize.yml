@@ -23,6 +23,13 @@ name: summarize
 #                      artifacts, which the workflow token has. Studies whose file is
 #                      generated (CIFAR-100) are found among that run's study-config-*
 #                      artifacts.
+#
+# The artifacts are fetched by experiments/fetch_run_artifacts.py, not by actions/download-
+# artifact: that action never lists the last page of a run's artifacts when given a run id, so
+# in a run with hundreds of seed artifacts it cannot see the oldest ones (the generated study
+# files) and treats "nothing matched" as success. The script lists every page, checks the list
+# against the run's artifact count, requires exactly one collection per study and every
+# generated study file, and says what it downloaded and where.
 
 on:
   workflow_call:
@@ -71,22 +78,12 @@ jobs:
           cache: pip
       - name: Install the package
         run: python -m pip install -e .
-      - name: Download the generated study files of the run, if it had any
-        continue-on-error: true  # a run of shipped studies has none; a missing file fails below
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4.3.0
-        with:
-          pattern: study-config-${{ inputs.run_id }}-*
-          path: generated
-          merge-multiple: true
-          run-id: ${{ inputs.run_id }}
-          github-token: ${{ github.token }}
-      - name: Download the collections of the run
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4.3.0
-        with:
-          pattern: core-results-*-${{ inputs.run_id }}-*
-          path: collections
-          run-id: ${{ inputs.run_id }}
-          github-token: ${{ github.token }}
+      - name: Fetch the collections and the generated study files of the run
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: >
+          python experiments/fetch_run_artifacts.py --run "$RUN_ID" --repo "$GITHUB_REPOSITORY"
+          --studies "$STUDIES" --shipped configs --collections collections --generated generated
       - name: Summarise (refused unless every study is complete and valid)
         run: |
           args=()

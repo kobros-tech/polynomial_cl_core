@@ -23,6 +23,9 @@ name: cifar100-study
 # overwrite, so a re-run does not collide with earlier uploads. Per-seed artifacts stay as
 # recovery data. Retention is 90 days.
 
+# A change to summarize.yml or to the artifact fetch script does not start this workflow: it
+# cannot change what an experiment computes, and the summary of a finished run is made by
+# starting `summarize` by hand with that run's id.
 on:
   workflow_dispatch:
   push:
@@ -37,7 +40,6 @@ on:
       - "pyproject.toml"
       - ".github/workflows/cifar100-study.yml"
       - ".github/workflows/experiments.yml"
-      - ".github/workflows/summarize.yml"
 
 permissions:
   contents: read

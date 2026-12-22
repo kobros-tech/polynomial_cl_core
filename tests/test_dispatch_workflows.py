@@ -163,11 +163,10 @@ def test_every_action_is_pinned_to_a_commit_and_from_the_known_set(name):
             "actions/upload-artifact",
             "actions/download-artifact",
         },
-        "summarize": {
+        "summarize": {  # artifacts are read by experiments/fetch_run_artifacts.py
             "actions/checkout",
             "actions/setup-python",
             "actions/upload-artifact",
-            "actions/download-artifact",
         },
     }[name]
     assert set(used) == allowed
@@ -276,7 +275,6 @@ def test_the_dispatcher_starts_for_what_a_study_depends_on_and_nothing_else():
         "experiments/study.py",
         "pyproject.toml",
         ".github/workflows/experiments.yml",
-        ".github/workflows/summarize.yml",
         ".github/workflows/dispatch-studies.yml",
     ):
         assert triggered_by("dispatch-studies", "push", changed), changed
@@ -289,6 +287,8 @@ def test_the_dispatcher_starts_for_what_a_study_depends_on_and_nothing_else():
         ".github/workflows/tests.yml",
         ".github/workflows/cifar100-inspect.yml",
         ".github/workflows/cifar100-study.yml",
+        ".github/workflows/summarize.yml",  # reporting cannot change an experiment
+        "experiments/fetch_run_artifacts.py",
     ):
         assert not triggered_by("dispatch-studies", "push", unrelated), unrelated
     for pattern in paths:  # every pattern names something that exists
