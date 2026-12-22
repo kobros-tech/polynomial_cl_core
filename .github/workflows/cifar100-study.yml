@@ -1,0 +1,191 @@
+name: cifar100-study
+
+# CIFAR-100, end to end, in one run. Automatic on a push to main that changes what it depends on,
+# and by hand (Actions > cifar100-study > Run workflow; no inputs). Nothing is committed: the
+# study files are generated at run time from the verified archive and passed on as artifacts.
+#
+#   prepare   downloads the official archive (restored from the cache when an earlier run saved
+#             it), refuses it unless its MD5 is the official one, records its SHA-256 and the
+#             channel statistics, and writes the primary-comparison study file from the
+#             template. No placeholder survives: the study file is validated before upload.
+#   primary   runs configs of the primary comparison (ordinary vs relaxed, validation and test
+#             seeds) through the reusable experiments.yml: one job per seed, one collection.
+#   select    summarises the primary collection (selection reads validation runs only) and
+#             writes the degree-control study file with the selected learning rate for each
+#             method. The degree-control candidates and the acquisition floor are the ones the
+#             Split MNIST study uses.
+#   degree    runs the degree-control study through experiments.yml.
+#   summary   summarize.yml: study-summary (compact JSON and Markdown) and study-evidence (all
+#             bundles). Runs only when both studies are complete, so a failed seed, cell or
+#             study fails the run; nothing reports success for an incomplete result.
+#
+# Re-running failed jobs repeats only what failed; artifact names carry the run attempt or
+# overwrite, so a re-run does not collide with earlier uploads. Per-seed artifacts stay as
+# recovery data. Retention is 90 days.
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths:
+      - "configs/templates/*cifar100*.json"
+      - "src/polynomial_cl/data/cifar100.py"
+      - "src/polynomial_cl/study/generate.py"
+      - "src/polynomial_cl/study/summary.py"
+      - "experiments/study.py"
+      - "pyproject.toml"
+      - ".github/workflows/cifar100-study.yml"
+      - ".github/workflows/experiments.yml"
+      - ".github/workflows/summarize.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cifar100-study-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      CIFAR100_ARCHIVE: data/cifar100/cifar-100-python.tar.gz
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065  # v5.6.0
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install the package
+        run: python -m pip install -e .
+      - name: Restore the archive an earlier run saved, if any
+        id: restore
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
+        with:
+          path: data
+          key: data-split-cifar100-lookup-${{ github.run_id }}
+          restore-keys: data-split-cifar100-
+      - name: Download the official archive (nothing is downloaded when it was restored)
+        run: python -c "from pathlib import Path; from polynomial_cl.data.cifar100 import fetch; print(fetch(Path('data/cifar100')))"
+      - name: Verify the official MD5 and record the SHA-256 and channel statistics
+        run: python experiments/study.py inspect-cifar100 --archive "$CIFAR100_ARCHIVE" > cifar100-report.json
+      - name: Show the report
+        run: cat cifar100-report.json
+      - name: Write the primary-comparison study file from its template
+        run: python experiments/study.py make-config --template configs/templates/primary-comparison-cifar100.template.json --report cifar100-report.json --output generated
+      - name: Name the dataset cache after the archive's checksums
+        id: datakey
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import hashlib, json
+          dataset = json.load(open("generated/primary-comparison-cifar100.json", encoding="utf-8"))["dataset"]
+          digest = hashlib.sha256(json.dumps(dataset["sha256"], sort_keys=True).encode()).hexdigest()
+          print(f"key=data-{dataset['id']}-{digest[:16]}")
+          PY
+      - name: Save the verified archive for this and later runs
+        if: ${{ steps.restore.outputs.cache-matched-key != steps.datakey.outputs.key }}
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
+        with:
+          path: data
+          key: ${{ steps.datakey.outputs.key }}
+      - name: Upload the archive report
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
+        with:
+          name: cifar100-archive-report-${{ github.run_id }}
+          path: cifar100-report.json
+          if-no-files-found: error
+          retention-days: 90
+          overwrite: true
+      - name: Upload the primary-comparison study file
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
+        with:
+          name: study-config-${{ github.run_id }}-primary
+          path: generated/primary-comparison-cifar100.json
+          if-no-files-found: error
+          retention-days: 90
+          overwrite: true
+
+  primary:
+    needs: prepare
+    permissions:
+      contents: read
+    uses: ./.github/workflows/experiments.yml
+    with:
+      study: primary-comparison-cifar100
+      config_artifact: study-config-${{ github.run_id }}-primary
+
+  select:
+    needs: primary
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065  # v5.6.0
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install the package
+        run: python -m pip install -e .
+      - name: Download the archive report
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4.3.0
+        with:
+          name: cifar100-archive-report-${{ github.run_id }}
+          path: inputs
+      - name: Download the primary study file
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4.3.0
+        with:
+          name: study-config-${{ github.run_id }}-primary
+          path: inputs
+      - name: Download the primary collection
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4.3.0
+        with:
+          pattern: core-results-*-${{ github.run_id }}-primary-comparison-cifar100
+          path: collections
+      - name: Summarise the primary comparison (selection reads validation runs only)
+        run: >
+          python experiments/study.py summarize
+          --study inputs/primary-comparison-cifar100.json
+          --collections collections --summary-output selection --evidence-output selection-evidence
+      - name: Write the degree-control study file with the selected rates
+        run: >
+          python experiments/study.py make-config
+          --template configs/templates/degree-control-cifar100.template.json
+          --report inputs/cifar100-report.json --selection selection/summary.json
+          --output generated
+      - name: Upload the degree-control study file
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
+        with:
+          name: study-config-${{ github.run_id }}-degree
+          path: generated/degree-control-cifar100.json
+          if-no-files-found: error
+          retention-days: 90
+          overwrite: true
+      - name: Upload the selection (primary-comparison summary)
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
+        with:
+          name: cifar100-primary-selection-${{ github.run_id }}
+          path: selection
+          if-no-files-found: error
+          retention-days: 90
+          overwrite: true
+
+  degree:
+    needs: select
+    permissions:
+      contents: read
+    uses: ./.github/workflows/experiments.yml
+    with:
+      study: degree-control-cifar100
+      config_artifact: study-config-${{ github.run_id }}-degree
+
+  summary:
+    needs: [primary, degree]
+    permissions:
+      contents: read
+      actions: read
+    uses: ./.github/workflows/summarize.yml
+    with:
+      studies: primary-comparison-cifar100 degree-control-cifar100
+      run_id: ${{ github.run_id }}

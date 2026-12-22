@@ -2,10 +2,11 @@
 # SPDX-License-Identifier: MIT
 """``dispatch-studies.yml`` and ``cifar100-inspect.yml``: automatic, least-privilege, consistent.
 
-Neither has a manual trigger. ``dispatch-studies.yml`` discovers the shipped studies and calls the
-reusable ``experiments.yml`` once per study; ``cifar100-inspect.yml`` runs only when something it
-measures changes. The workflows are read, never run: nothing here contacts GitHub. The one shell
-step that discovers the studies is executed locally against a throwaway directory.
+``dispatch-studies.yml`` discovers the shipped studies, calls the reusable ``experiments.yml``
+once per study and then the reusable ``summarize.yml``; ``cifar100-inspect.yml`` runs only when
+something it measures changes. Both study workflows also have a manual trigger. The workflows
+are read, never run: nothing here contacts GitHub. The one shell step that discovers the
+studies is executed locally against a throwaway directory.
 """
 
 import copy
@@ -34,10 +35,12 @@ ALL = (
     "experiments",
     "dispatch-studies",
     "cifar100-inspect",
+    "cifar100-study",
+    "summarize",
 )
 TEXTS = {name: (WORKFLOWS / f"{name}.yml").read_text(encoding="utf-8") for name in ALL}
 FLOWS = {name: yaml.safe_load(text) for name, text in TEXTS.items()}
-NEW = ("dispatch-studies", "cifar100-inspect")
+NEW = ("dispatch-studies", "cifar100-inspect", "cifar100-study", "summarize")
 
 
 def triggers(name):
@@ -59,23 +62,24 @@ def triggered_by(name, event, path):
     return any(path_matches(p, path) for p in triggers(name)[event]["paths"])
 
 
-# ------------------------------------------------------------------ automatic, never manual
+# ------------------------------------------------------------------ only the intended triggers
 
-AUTOMATIC = {
+TRIGGERS = {
     "tests": {"push", "pull_request"},
     "lint": {"push", "pull_request"},
     "notebooks": {"push", "pull_request"},
     "experiments": {"workflow_call"},
-    "dispatch-studies": {"push"},
+    "dispatch-studies": {"push", "workflow_dispatch"},
     "cifar100-inspect": {"push", "pull_request"},
+    "cifar100-study": {"push", "workflow_dispatch"},
+    "summarize": {"workflow_call", "workflow_dispatch"},
 }
 
 
 @pytest.mark.parametrize("name", ALL)
-def test_no_workflow_has_a_manual_trigger_and_each_has_exactly_its_own(name):
-    assert set(triggers(name)) == AUTOMATIC[name]
+def test_each_workflow_has_exactly_its_own_triggers(name):
+    assert set(triggers(name)) == TRIGGERS[name]
     for forbidden in (
-        "workflow_dispatch",
         "gh workflow run",
         "gh run ",
         "schedule:",
@@ -86,20 +90,25 @@ def test_no_workflow_has_a_manual_trigger_and_each_has_exactly_its_own(name):
     ):
         assert forbidden not in TEXTS[name], (name, forbidden)
     assert "github.event.inputs" not in TEXTS[name]
-    if name != "experiments":  # only the reusable workflow declares inputs
+    if name not in (
+        "experiments",
+        "summarize",
+    ):  # only the reusable workflows read inputs
         assert not re.search(r"\binputs\.", TEXTS[name]), name
 
 
-@pytest.mark.parametrize("name", ["tests", "lint", "notebooks", *NEW[1:]])
+@pytest.mark.parametrize("name", ["tests", "lint", "notebooks", "cifar100-inspect"])
 def test_a_push_to_a_pull_request_branch_does_not_run_the_workflow_twice(name):
     # push is limited to main; the same commit on a branch is covered by its pull_request run
     assert triggers(name)["push"]["branches"] == ["main"]
     assert "pull_request" in triggers(name)
 
 
-def test_the_study_dispatcher_never_runs_on_a_pull_request():
-    assert "pull_request" not in triggers("dispatch-studies")  # ~860 seed jobs per run
-    assert triggers("dispatch-studies")["push"]["branches"] == ["main"]
+@pytest.mark.parametrize("name", ["dispatch-studies", "cifar100-study"])
+def test_a_study_workflow_never_runs_on_a_pull_request(name):
+    assert "pull_request" not in triggers(name)  # ~860 seed jobs per run
+    assert triggers(name)["push"]["branches"] == ["main"]
+    assert "workflow_dispatch" in triggers(name)  # and can be started by hand
 
 
 @pytest.mark.parametrize("name", NEW)
@@ -132,7 +141,7 @@ def test_every_action_is_pinned_to_a_commit_and_from_the_known_set(name):
     assert lines
     used = []
     for line in lines:
-        if re.fullmatch(r"\s*uses:\s+\./\.github/workflows/[a-z-]+\.yml", line):
+        if re.fullmatch(r"\s*uses:\s+\./\.github/workflows/[a-z0-9-]+\.yml", line):
             continue  # a local reusable workflow runs at the caller's own commit
         match = re.fullmatch(
             r"\s*(?:-\s+)?uses:\s+(\S+)@([0-9a-f]{40})\s+#\s+v\d+\.\d+\.\d+", line
@@ -146,6 +155,20 @@ def test_every_action_is_pinned_to_a_commit_and_from_the_known_set(name):
             "actions/setup-python",
             "actions/upload-artifact",
         },
+        "cifar100-study": {
+            "actions/checkout",
+            "actions/setup-python",
+            "actions/cache/restore",
+            "actions/cache/save",
+            "actions/upload-artifact",
+            "actions/download-artifact",
+        },
+        "summarize": {
+            "actions/checkout",
+            "actions/setup-python",
+            "actions/upload-artifact",
+            "actions/download-artifact",
+        },
     }[name]
     assert set(used) == allowed
 
@@ -155,6 +178,7 @@ def test_the_ops_workflows_use_the_same_action_revisions_as_the_study_workflow()
         return dict(re.findall(r"uses:\s*(\S+)@([0-9a-f]{40})", TEXTS[name]))
 
     study = revisions("experiments")
+    study["actions/cache/save"] = study["actions/cache"]  # one release of actions/cache
     for name in NEW:
         for action, sha in revisions(name).items():
             assert study[action] == sha, (name, action)
@@ -180,14 +204,18 @@ def test_every_job_that_runs_steps_has_a_timeout_and_python_312(name):
 def test_permissions_are_the_least_that_each_workflow_needs():
     assert FLOWS["cifar100-inspect"]["permissions"] == {"contents": "read"}
     assert "permissions" not in FLOWS["cifar100-inspect"]["jobs"]["inspect"]
-    # nothing starts another run by API any more, so no job needs more than reading contents
+    # reading artifacts (to summarise another run's collections) is the only addition
+    summarising = {"contents": "read", "actions": "read"}
     for name in ALL:
-        assert FLOWS[name]["permissions"] == {"contents": "read"}, name
-        for job in FLOWS[name]["jobs"].values():
-            assert job.get("permissions", {"contents": "read"}) == {
-                "contents": "read"
-            }, name
+        expected = summarising if name == "summarize" else {"contents": "read"}
+        assert FLOWS[name]["permissions"] == expected, name
+        for key, job in FLOWS[name]["jobs"].items():
+            calls_summarize = job.get("uses", "").endswith("/summarize.yml")
+            assert job.get("permissions", expected) == (
+                summarising if calls_summarize else expected
+            ), (name, key)
     assert "GITHUB_TOKEN" not in TEXTS["experiments"]
+    assert "github.token" not in TEXTS["experiments"]  # only summarize reads other runs
 
 
 # ------------------------------------------------------------------ dispatch-studies
@@ -195,7 +223,7 @@ def test_permissions_are_the_least_that_each_workflow_needs():
 
 def test_the_dispatcher_is_discover_then_one_call_of_the_study_workflow_per_study():
     flow = FLOWS["dispatch-studies"]
-    assert list(flow["jobs"]) == ["discover", "study"]
+    assert list(flow["jobs"]) == ["discover", "study", "summary"]
     study = flow["jobs"]["study"]
     assert study["uses"] == "./.github/workflows/experiments.yml"
     assert (WORKFLOWS / "experiments.yml").is_file()
@@ -206,9 +234,8 @@ def test_the_dispatcher_is_discover_then_one_call_of_the_study_workflow_per_stud
     }
     callee = triggers("experiments")["workflow_call"]["inputs"]
     assert study["with"] == {"study": "${{ matrix.study }}"}
-    assert set(study["with"]) == set(
-        callee
-    )  # passes every input, and only inputs it has
+    assert set(study["with"]) <= set(callee)  # only inputs it has ...
+    assert {k for k, v in callee.items() if v["required"]} <= set(study["with"])
     assert "secrets" not in study and "env" not in study  # env is not inherited anyway
     assert flow["jobs"]["discover"]["outputs"]["studies"] == (
         "${{ steps.studies.outputs.studies }}"
@@ -216,12 +243,15 @@ def test_the_dispatcher_is_discover_then_one_call_of_the_study_workflow_per_stud
 
 
 def test_the_matrix_of_studies_stays_far_below_githubs_limits():
-    # one matrix may generate 256 jobs; the same called file counts once toward the limit of
-    # unique reusable workflows; the nesting here is two levels (dispatcher, study workflow)
+    # one matrix may generate 256 jobs; a caller may use at most 20 unique reusable workflows;
+    # the nesting is two levels (a dispatcher, the study or summary workflow) and neither of
+    # those calls another workflow
     assert len(CONFIGS) < 256
-    assert (
-        len(re.findall(r"uses:\s*\./\.github/workflows/", "".join(TEXTS.values()))) == 1
-    )
+    for name in ("dispatch-studies", "cifar100-study"):
+        called = set(re.findall(r"uses:\s*\./\.github/workflows/(\S+)", TEXTS[name]))
+        assert called <= {"experiments.yml", "summarize.yml"}
+    for name in ("experiments", "summarize"):
+        assert "./.github/workflows/" not in TEXTS[name]
 
 
 def test_the_dispatcher_and_the_study_workflow_do_not_share_a_concurrency_group():
@@ -241,10 +271,12 @@ def test_the_dispatcher_starts_for_what_a_study_depends_on_and_nothing_else():
         "configs/primary-comparison.json",
         "configs/degree-control.json",
         "src/polynomial_cl/study/runner.py",
+        "src/polynomial_cl/study/summary.py",
         "src/polynomial_cl/continual/strategies.py",
         "experiments/study.py",
         "pyproject.toml",
         ".github/workflows/experiments.yml",
+        ".github/workflows/summarize.yml",
         ".github/workflows/dispatch-studies.yml",
     ):
         assert triggered_by("dispatch-studies", "push", changed), changed
@@ -256,6 +288,7 @@ def test_the_dispatcher_starts_for_what_a_study_depends_on_and_nothing_else():
         "experiments/degree_control.py",
         ".github/workflows/tests.yml",
         ".github/workflows/cifar100-inspect.yml",
+        ".github/workflows/cifar100-study.yml",
     ):
         assert not triggered_by("dispatch-studies", "push", unrelated), unrelated
     for pattern in paths:  # every pattern names something that exists

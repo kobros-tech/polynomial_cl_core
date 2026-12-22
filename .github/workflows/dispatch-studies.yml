@@ -3,8 +3,9 @@ name: dispatch-studies
 # Automatic. Runs every shipped study (configs/*.json) by calling the reusable experiments.yml
 # once per study. It starts on a push to main that changes something a study depends on: a study
 # file, the package, the study command line, the pinned stable revision (pyproject.toml), or the
-# two study workflows. It never runs on a pull request (a full run is about 860 seed jobs) and
-# there is no manual trigger. A push that changes none of those paths starts nothing.
+# study workflows. It never runs on a pull request (a full run is about 860 seed jobs). It can
+# also be started by hand (Actions > dispatch-studies > Run workflow). A push that changes none
+# of those paths starts nothing.
 #
 #   discover  lists the shipped studies with `experiments/study.py list-studies` and fails if the
 #             list is empty or holds a name the study workflow would refuse.
@@ -12,15 +13,19 @@ name: dispatch-studies
 #             study stays its own set of plan / seed / collect jobs, so every result collection
 #             keeps its own artifacts, named after the study and this run. One failing study does
 #             not stop the others (fail-fast is off).
+#   summary   summarize.yml, once every study succeeded: the compact `study-summary` artifact
+#             (JSON and Markdown) and `study-evidence`. A failed study fails the run and no
+#             summary is published for it.
 #
 # Every study of one run uses the commit that triggered it: a called workflow runs at its
 # caller's commit, so no branch-moved guard is needed. A newer push to main supersedes a run that
 # is still in progress (its results would be for a commit that is no longer the head).
 #
-# Round 1 starts what exists; the CIFAR-100 degree-control study is added to configs/ only after
-# the CIFAR-100 primary-comparison results are in (its rates are selected from them).
+# CIFAR-100 is not in configs/: its study files are generated from the verified archive and from
+# the primary results, so it has its own workflow, cifar100-study.yml.
 
 on:
+  workflow_dispatch:
   push:
     branches:
       - main
@@ -30,6 +35,7 @@ on:
       - "experiments/study.py"
       - "pyproject.toml"
       - ".github/workflows/experiments.yml"
+      - ".github/workflows/summarize.yml"
       - ".github/workflows/dispatch-studies.yml"
 
 permissions:
@@ -88,3 +94,13 @@ jobs:
     uses: ./.github/workflows/experiments.yml
     with:
       study: ${{ matrix.study }}
+
+  summary:
+    needs: [discover, study]
+    permissions:
+      contents: read
+      actions: read
+    uses: ./.github/workflows/summarize.yml
+    with:
+      studies: ${{ join(fromJSON(needs.discover.outputs.studies), ' ') }}
+      run_id: ${{ github.run_id }}

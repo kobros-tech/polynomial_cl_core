@@ -20,9 +20,16 @@ name: experiments
 # The bundles' own provenance (run id, attempt, url) is unchanged; their `workflow_path` is the
 # caller's (GITHUB_WORKFLOW_REF is the caller's), i.e. .github/workflows/dispatch-studies.yml.
 #
+# A study whose file is generated rather than shipped (CIFAR-100: the file needs the measured
+# checksum and statistics, and the degree-control rates come from the primary results) passes
+# `config_artifact`, the name of an artifact holding configs/<study>.json; every job downloads
+# it before it reads the study. The dataset cache is keyed by the dataset's checksums, so every
+# study of one dataset, and every later run, reuses one verified download.
+#
 # Every bundle keeps the identity of each of its seed jobs under logs/seeds/. The result bundles
 # (polynomial_cl.artifacts) and the seed records are the only output. Nothing is committed,
-# tuned or summarised here; selection and aggregation belong to the consumer. GitHub keeps
+# tuned or summarised here; summarize.yml (see summarize.yml) turns the collections into one
+# compact summary. GitHub keeps
 # artifacts for at most 90 days: download the collection before then (see README).
 
 on:
@@ -32,6 +39,13 @@ on:
         description: Name of a shipped study, i.e. its file in configs/ without .json
         required: true
         type: string
+      config_artifact:
+        description: >-
+          Optional. Name of an artifact holding the study file configs/<study>.json, for a study
+          whose file is generated from measured values (CIFAR-100) instead of shipped
+        required: false
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -49,6 +63,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     outputs:
+      data_key: ${{ steps.datakey.outputs.key }}
       cells: ${{ steps.plan.outputs.cells }}
       count: ${{ steps.plan.outputs.count }}
       seeds: ${{ steps.plan.outputs.seeds }}
@@ -57,6 +72,12 @@ jobs:
       chunk2: ${{ steps.plan.outputs.chunk2 }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+      - name: Fetch the generated study file
+        if: ${{ inputs.config_artifact != '' }}
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4.3.0
+        with:
+          name: ${{ inputs.config_artifact }}
+          path: configs
       - name: Check the study name and that the study file exists
         run: |
           [[ "$STUDY_NAME" =~ ^[A-Za-z0-9][A-Za-z0-9_-]*$ ]] || { echo "error: invalid study name '$STUDY_NAME'" >&2; exit 1; }
@@ -65,11 +86,20 @@ jobs:
         with:
           python-version: "3.12"
           cache: pip
+      - name: Name the dataset cache after the dataset's checksums, not after the study
+        id: datakey
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import hashlib, json, os
+          dataset = json.load(open(os.environ["STUDY"], encoding="utf-8"))["dataset"]
+          digest = hashlib.sha256(json.dumps(dataset["sha256"], sort_keys=True).encode()).hexdigest()
+          print(f"key=data-{dataset['id']}-{digest[:16]}")
+          PY
       - name: Cache the verified dataset for the seed jobs
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
         with:
           path: data
-          key: data-${{ hashFiles(format('configs/{0}.json', inputs.study)) }}
+          key: ${{ steps.datakey.outputs.key }}
       - name: Install the package and the pinned stable revision
         run: python -m pip install -e .
       - name: Check the dataset files against the study's checksums
@@ -93,6 +123,12 @@ jobs:
       SEED: ${{ matrix.seed }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+      - name: Fetch the generated study file
+        if: ${{ inputs.config_artifact != '' }}
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4.3.0
+        with:
+          name: ${{ inputs.config_artifact }}
+          path: configs
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065  # v5.6.0
         with:
           python-version: "3.12"
@@ -101,7 +137,7 @@ jobs:
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
         with:
           path: data
-          key: data-${{ hashFiles(format('configs/{0}.json', inputs.study)) }}
+          key: ${{ needs.plan.outputs.data_key }}
       - name: Install the package and the pinned stable revision
         run: python -m pip install -e .
       - name: Check the checked-out revision and the stable pin
@@ -133,6 +169,12 @@ jobs:
       SEED: ${{ matrix.seed }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+      - name: Fetch the generated study file
+        if: ${{ inputs.config_artifact != '' }}
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4.3.0
+        with:
+          name: ${{ inputs.config_artifact }}
+          path: configs
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065  # v5.6.0
         with:
           python-version: "3.12"
@@ -141,7 +183,7 @@ jobs:
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
         with:
           path: data
-          key: data-${{ hashFiles(format('configs/{0}.json', inputs.study)) }}
+          key: ${{ needs.plan.outputs.data_key }}
       - name: Install the package and the pinned stable revision
         run: python -m pip install -e .
       - name: Check the checked-out revision and the stable pin
@@ -173,6 +215,12 @@ jobs:
       SEED: ${{ matrix.seed }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+      - name: Fetch the generated study file
+        if: ${{ inputs.config_artifact != '' }}
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4.3.0
+        with:
+          name: ${{ inputs.config_artifact }}
+          path: configs
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065  # v5.6.0
         with:
           python-version: "3.12"
@@ -181,7 +229,7 @@ jobs:
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830  # v4.3.0
         with:
           path: data
-          key: data-${{ hashFiles(format('configs/{0}.json', inputs.study)) }}
+          key: ${{ needs.plan.outputs.data_key }}
       - name: Install the package and the pinned stable revision
         run: python -m pip install -e .
       - name: Check the checked-out revision and the stable pin
@@ -205,6 +253,12 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+      - name: Fetch the generated study file
+        if: ${{ inputs.config_artifact != '' }}
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4.3.0
+        with:
+          name: ${{ inputs.config_artifact }}
+          path: configs
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065  # v5.6.0
         with:
           python-version: "3.12"
@@ -233,6 +287,7 @@ jobs:
           path: bundles
           if-no-files-found: error
           retention-days: 90
+          overwrite: true
       - name: Upload the index of the collection
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
         with:
@@ -240,3 +295,4 @@ jobs:
           path: index.json
           if-no-files-found: error
           retention-days: 90
+          overwrite: true

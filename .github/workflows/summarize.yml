@@ -1,0 +1,116 @@
+name: summarize
+
+# Turns the collections of one workflow run into two small artifacts, so that nobody has to
+# download the several hundred per-seed artifacts to read the outcome:
+#
+#   study-summary   summary.json and report.md: selected rates, validation accuracy and
+#                   forgetting used for selection, held-out test accuracy and forgetting
+#                   (mean and standard deviation), the baseline comparison, accuracy after
+#                   each experience, and the study configuration. Configurations are
+#                   selected on validation runs only; test results are read afterwards.
+#   study-evidence  every bundle of every study (all per-seed records) and records.json: the
+#                   detailed evidence behind the summary.
+#
+# The per-seed artifacts and the core-results-* collections stay where they are; nothing is
+# deleted or replaced. The summary is refused (this job fails, nothing is uploaded) unless
+# every planned cell has all its seeds and every bundle is valid.
+#
+# Two ways in:
+#   workflow_call      from a study workflow, for the run that produced the collections
+#                      (dispatch-studies.yml: Split MNIST; cifar100-study.yml: CIFAR-100).
+#   workflow_dispatch  by hand, for ANY earlier run: give its run id (the number in its URL)
+#                      and the studies to summarise. Needs only the permission to read
+#                      artifacts, which the workflow token has. Studies whose file is
+#                      generated (CIFAR-100) are found among that run's study-config-*
+#                      artifacts.
+
+on:
+  workflow_call:
+    inputs:
+      studies:
+        description: Space-separated study names to summarise
+        required: true
+        type: string
+      run_id:
+        description: Run whose collections to summarise
+        required: true
+        type: string
+  workflow_dispatch:
+    inputs:
+      studies:
+        description: Space-separated study names, as in configs/ or the run's study-config artifacts
+        required: true
+        type: string
+        default: primary-comparison degree-control
+      run_id:
+        description: Id of the run that produced the collections (the number in its URL)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  STUDIES: ${{ inputs.studies }}
+  RUN_ID: ${{ inputs.run_id }}
+
+jobs:
+  summarize:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+      - name: Check the inputs
+        run: |
+          [[ "$RUN_ID" =~ ^[0-9]+$ ]] || { echo "error: run id must be a number" >&2; exit 1; }
+          [[ "$STUDIES" =~ ^[A-Za-z0-9_\ -]+$ ]] || { echo "error: invalid study names" >&2; exit 1; }
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065  # v5.6.0
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install the package
+        run: python -m pip install -e .
+      - name: Download the generated study files of the run, if it had any
+        continue-on-error: true  # a run of shipped studies has none; a missing file fails below
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4.3.0
+        with:
+          pattern: study-config-${{ inputs.run_id }}-*
+          path: generated
+          merge-multiple: true
+          run-id: ${{ inputs.run_id }}
+          github-token: ${{ github.token }}
+      - name: Download the collections of the run
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4.3.0
+        with:
+          pattern: core-results-*-${{ inputs.run_id }}-*
+          path: collections
+          run-id: ${{ inputs.run_id }}
+          github-token: ${{ github.token }}
+      - name: Summarise (refused unless every study is complete and valid)
+        run: |
+          args=()
+          for study in $STUDIES; do
+            if [ -f "generated/$study.json" ]; then file="generated/$study.json"; else file="configs/$study.json"; fi
+            test -f "$file" || { echo "error: no study file for $study" >&2; exit 1; }
+            args+=(--study "$file")
+          done
+          python experiments/study.py summarize "${args[@]}" \
+            --collections collections --summary-output summary --evidence-output evidence
+          cat summary/report.md >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload the compact summary
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
+        with:
+          name: study-summary
+          path: summary
+          if-no-files-found: error
+          retention-days: 90
+          overwrite: true
+      - name: Upload the evidence
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
+        with:
+          name: study-evidence
+          path: evidence
+          if-no-files-found: error
+          retention-days: 90
+          overwrite: true

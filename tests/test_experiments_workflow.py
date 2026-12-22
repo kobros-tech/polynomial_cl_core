@@ -56,14 +56,16 @@ def test_the_only_trigger_is_a_workflow_call():
         assert forbidden not in TEXT, forbidden
 
 
-def test_the_one_input_is_a_required_study_name_and_nothing_else_is_read():
+def test_the_inputs_are_a_required_study_name_and_an_optional_generated_file():
     inputs = TRIGGERS["workflow_call"]["inputs"]
-    assert list(inputs) == ["study"]
+    assert list(inputs) == ["study", "config_artifact"]
     assert inputs["study"]["required"] is True
     assert inputs["study"]["type"] == "string"
     assert "options" not in inputs["study"]  # workflow_call has no choice type
+    assert inputs["config_artifact"]["required"] is False
+    assert inputs["config_artifact"]["default"] == ""  # shipped studies pass nothing
     # every inputs.<name> the file reads is an input it declares (no stale inputs.dataset)
-    assert set(re.findall(r"\binputs\.(\w+)", TEXT)) == {"study"}
+    assert set(re.findall(r"\binputs\.(\w+)", TEXT)) == {"study", "config_artifact"}
     assert "github.event.inputs" not in TEXT
 
 
@@ -76,10 +78,11 @@ def test_the_study_path_is_never_built_from_an_empty_name():
     names = [s.get("name", s.get("uses", "")) for s in steps("plan")]
     assert names.index(first["name"]) < names.index(
         "Cache the verified dataset for the seed jobs"
-    )  # before the cache key hashes configs/<study>.json
+    )  # before the cache key is made from configs/<study>.json
     assert steps("plan")[0]["uses"].startswith(
         "actions/checkout@"
     )  # the guard tests a file
+    assert names.index("Fetch the generated study file") < names.index(first["name"])
 
 
 def run_guard(study, cwd=ROOT):
@@ -288,20 +291,74 @@ def test_the_seed_jobs_and_the_plan_share_one_dataset_cache():
         s for s in steps("plan") if s.get("uses", "").startswith("actions/cache@")
     )
     assert plan_cache["with"]["path"] == "data"
+    assert plan_cache["with"]["key"] == "${{ steps.datakey.outputs.key }}"
+    assert WORKFLOW["jobs"]["plan"]["outputs"]["data_key"] == plan_cache["with"]["key"]
     for name in RUN_JOBS:
         restore = next(
             s
             for s in steps(name)
             if s.get("uses", "").startswith("actions/cache/restore")
         )
-        assert restore["with"] == plan_cache["with"]  # same path, same key
-    assert "inputs.study" in plan_cache["with"]["key"]
+        assert restore["with"]["path"] == "data"
+        assert restore["with"]["key"] == "${{ needs.plan.outputs.data_key }}"
+
+
+def datakey(study_file, tmp_path):
+    script = next(s for s in steps("plan") if s.get("id") == "datakey")["run"]
+    body = script.split("<<'PY'")[1].split("PY\n")[0].split("\n", 1)[1]
+    import textwrap
+
+    result = subprocess.run(
+        ["python3", "-c", textwrap.dedent(body)],
+        cwd=tmp_path,
+        env={"PATH": "/usr/bin:/bin:/usr/local/bin", "STUDY": str(study_file)},
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return result.stdout.strip()
+
+
+def test_the_dataset_cache_is_named_after_the_checksums_so_studies_share_it(tmp_path):
+    keys = {p.stem: datakey(p, tmp_path) for p in CONFIGS}
+    by_dataset = {}
+    for path in CONFIGS:
+        by_dataset.setdefault(load_config(path).dataset["id"], set()).add(
+            keys[path.stem]
+        )
+    assert all(len(k) == 1 for k in by_dataset.values())  # one cache per dataset
+    assert len({k for ks in by_dataset.values() for k in ks}) == len(by_dataset)
+    changed = json.loads(CONFIGS[0].read_text())
+    for name in changed["dataset"]["sha256"]:
+        changed["dataset"]["sha256"][name] = "0" * 64
+    other = tmp_path / "other.json"
+    other.write_text(json.dumps(changed))
+    assert datakey(other, tmp_path) != keys[CONFIGS[0].stem]  # other bytes, other cache
+
+
+def seed_download(job):
+    return next(
+        s
+        for s in steps(job)
+        if s.get("uses", "").startswith("actions/download") and "pattern" in s["with"]
+    )
+
+
+def test_a_generated_study_file_is_fetched_by_every_job_before_it_is_read():
+    for job in WORKFLOW["jobs"]:
+        first = steps(job)[:2]
+        fetch = first[1]
+        assert first[0]["uses"].startswith("actions/checkout@")
+        assert fetch["name"] == "Fetch the generated study file", job
+        assert fetch["if"] == "${{ inputs.config_artifact != '' }}"
+        assert fetch["with"] == {
+            "name": "${{ inputs.config_artifact }}",
+            "path": "configs",
+        }
 
 
 def test_the_collection_assembles_checks_and_uploads_one_complete_collection():
-    download = next(
-        s for s in steps("collect") if s.get("uses", "").startswith("actions/download")
-    )
+    download = seed_download("collect")
     # only this study's seed records: the run id alone is shared by every study of the run
     assert (
         download["with"]["pattern"] == "seed-${{ inputs.study }}-${{ github.run_id }}-*"
@@ -329,6 +386,7 @@ def test_the_collection_assembles_checks_and_uploads_one_complete_collection():
     )  # not mistaken for a collection
     for upload in (collection, index):
         assert upload["if-no-files-found"] == "error" and upload["retention-days"] == 90
+        assert upload["overwrite"] is True  # "re-run failed jobs" does not collide
 
 
 def test_the_collection_is_uploaded_only_after_it_has_been_checked():
@@ -337,7 +395,9 @@ def test_the_collection_is_uploaded_only_after_it_has_been_checked():
         "Upload the complete collection"
     )
     for step in steps("collect"):
-        assert "if" not in step  # no step is forced to run after a failure
+        # no step is forced to run after a failure; only the optional study-file fetch is skipped
+        assert step.get("if") in (None, "${{ inputs.config_artifact != '' }}")
+        assert "continue-on-error" not in step
 
 
 def test_the_workflow_runs_only_commands_the_cli_has():
@@ -422,9 +482,7 @@ def names_of(study):
 
 def test_two_studies_called_by_one_run_never_share_an_artifact_name_or_a_download():
     """The run id is the caller's, so it is the same for every study of a dispatcher run."""
-    download = next(
-        s for s in steps("collect") if s.get("uses", "").startswith("actions/download")
-    )["with"]["pattern"]
+    download = seed_download("collect")["with"]["pattern"]
     assert download == "seed-${{ inputs.study }}-${{ github.run_id }}-*"
     studies = [p.stem for p in CONFIGS]
     assert len(studies) >= 2

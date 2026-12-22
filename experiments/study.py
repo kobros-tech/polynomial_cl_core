@@ -12,9 +12,11 @@
     inspect-cifar100  print the checksums and channel statistics a CIFAR-100 study file needs
     check             validate one bundle
     check-collection  check a folder of downloaded bundles against their study
+    make-config       complete a CIFAR-100 template with measured values
+    summarize         one summary of complete collections (selection on validation only)
 
 Every subcommand stops with a non-zero status and a message on the first kind of failure;
-nothing here selects, tunes or summarises results.
+only ``summarize`` selects (on validation runs) and aggregates results.
 """
 
 import argparse
@@ -42,6 +44,8 @@ from polynomial_cl.study import (
     seed_jobs,
     write_seed_record,
 )
+from polynomial_cl.study.generate import fill_template, study_text
+from polynomial_cl.study.summary import SummaryError, build_summary
 
 
 def _add_data(p):
@@ -259,6 +263,29 @@ def command_check_collection(args, config):
     print(f"collection complete: {index['cells']} cells, core {index['core_sha'][:12]}")
 
 
+def command_make_config(args, config):
+    template = json.loads(args.template.read_text(encoding="utf-8"))
+    report = json.loads(args.report.read_text(encoding="utf-8"))
+    summary = None
+    if args.selection is not None:
+        summary = json.loads(args.selection.read_text(encoding="utf-8"))
+    study = fill_template(template, report, summary)
+    args.output.mkdir(parents=True, exist_ok=True)
+    path = args.output / f"{study['name']}.json"
+    path.write_text(study_text(study), encoding="utf-8")
+    print(f"wrote {path}")
+
+
+def command_summarize(args, config):
+    build_summary(
+        [load_config(path) for path in args.configs],
+        args.collections,
+        args.summary_output,
+        args.evidence_output,
+    )
+    print((args.summary_output / "report.md").read_text(encoding="utf-8"))
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     sub = parser.add_subparsers(dest="command", required=True)
@@ -319,11 +346,32 @@ def main(argv=None):
     p.add_argument("--core-sha")
     p.add_argument("--index-output", type=Path)
 
+    p = command("make-config", command_make_config, config=False)
+    p.add_argument("--template", type=Path, required=True)
+    p.add_argument(
+        "--report", type=Path, required=True, help="output of inspect-cifar100"
+    )
+    p.add_argument(
+        "--selection", type=Path, help="summary.json of the primary comparison"
+    )
+    p.add_argument("--output", type=Path, required=True, help="folder for the study")
+    p = command("summarize", command_summarize, config=False)
+    p.add_argument("--study", dest="configs", type=Path, action="append", required=True)
+    p.add_argument("--collections", type=Path, required=True)
+    p.add_argument("--summary-output", type=Path, required=True)
+    p.add_argument("--evidence-output", type=Path, required=True)
+
     args = parser.parse_args(argv)
     try:
         config = load_config(args.config) if hasattr(args, "config") else None
         args.handler(args, config)
-    except (ConfigError, DatasetError, ProvenanceError, SeedRecordError) as error:
+    except (
+        ConfigError,
+        DatasetError,
+        ProvenanceError,
+        SeedRecordError,
+        SummaryError,
+    ) as error:
         raise SystemExit(f"error: {error}") from None
 
 
